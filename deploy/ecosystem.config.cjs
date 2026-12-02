@@ -9,6 +9,8 @@ const VENV_PY = path.join(ROOT, ".venv", process.platform === "win32" ? "Scripts
 const VENV_UVICORN = path.join(ROOT, ".venv", process.platform === "win32" ? "Scripts" : "bin", "uvicorn");
 const VENV_CELERY = path.join(ROOT, ".venv", process.platform === "win32" ? "Scripts" : "bin", "celery");
 
+// 2026-12-02 运维优化：旧 bp-ingest 小时级全量调度器已退役（由 bp-etl + /etc/cron.d + Celery beat 取代），
+// 避免与统一 ETL 重复抓取并降低常驻内存。
 module.exports = {
   apps: [
     {
@@ -20,6 +22,7 @@ module.exports = {
       autorestart: true,
       max_restarts: 10,
       min_uptime: "10s",
+      max_memory_restart: "350M",
       env: {
         NODE_ENV: "production",
       },
@@ -33,8 +36,10 @@ module.exports = {
       autorestart: true,
       max_restarts: 10,
       min_uptime: "10s",
+      max_memory_restart: "400M",
       env: {
         NODE_ENV: "production",
+        NODE_OPTIONS: "--max-old-space-size=512",
         PORT: "3000",
         BP_API_BASE: process.env.BP_API_BASE || "http://127.0.0.1:8000",
         BP_SITE_URL: process.env.BP_SITE_URL || "http://localhost:3000",
@@ -47,19 +52,6 @@ module.exports = {
       },
     },
     {
-      name: "bp-ingest",
-      cwd: ROOT,
-      script: VENV_PY,
-      args: "-m bp_ingest schedule",
-      interpreter: "none",
-      autorestart: true,
-      max_restarts: 5,
-      min_uptime: "30s",
-      env: {
-        NODE_ENV: "production",
-      },
-    },
-    {
       name: "bp-worker",
       cwd: ROOT,
       script: VENV_CELERY,
@@ -68,6 +60,7 @@ module.exports = {
       autorestart: true,
       max_restarts: 10,
       min_uptime: "30s",
+      max_memory_restart: "300M",
       env: {
         NODE_ENV: "production",
       },
@@ -82,6 +75,7 @@ module.exports = {
       autorestart: true,
       max_restarts: 10,
       min_uptime: "30s",
+      max_memory_restart: "300M",
       env: {
         NODE_ENV: "production",
       },
@@ -97,6 +91,7 @@ module.exports = {
       autorestart: true,
       max_restarts: 10,
       min_uptime: "30s",
+      max_memory_restart: "300M",
       env: {
         NODE_ENV: "production",
       },
