@@ -18,3 +18,8 @@
 - CFFEX premium 12-02：16 行；API `/api/cffex/spot` 返回 12-02 点位。
 - 估值 latest：000300 trade_date=12-02、API rows trade_date=12-02；revalidate 200。
 - 组合：demo 12/22 等 min_clean=12-02，已排队后台回测；完成后 dashboard 数据日期推进到 12-02（多资产组合如美股未收盘仍会以完整日 12-01 为口径）。
+## 最终验证（2026-12-02 17:25 CST）
+- /cffex 渲染 DOM 含 2026-12-02（无 2026-12-01），premium 12-02 共 16 行。
+- /valuation 服务端 HTML/API 均含 2026-12-02；000300 latest=12-02；revalidate 200。
+- /dashboard 渲染 DOM 含 2026-12-02（无 2026-12-01）；demo 12/22 回测完成，data_as_of_date=12-02；其余组合按队列继续回测。
+- 剩余已知：index_quotes freshness 因免费源覆盖率为 stale（数据 as_of 已 12-02，属覆盖限制）；美股/商品等未收盘资产让多资产组合仍以完整日 12-01 为口径（正常）。
