@@ -182,9 +182,25 @@ def run_enqueue_ready() -> dict:
 
     try:
         with db.get_conn() as conn:
-            refresh_all_asset_status(conn)
-            queued = enqueue_ready_portfolios(conn)
-            conn.commit()
+            # 防止 beat 每 20 分钟任务在慢巡检(5-7min)时重叠：并发 refresh_asset_status
+            # 曾在 bp_asset_data_status 上造成 PostgreSQL deadlock。
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_try_advisory_lock(hashtext('bp.enqueue_ready'))"
+                )
+                locked = bool(cur.fetchone()[0])
+            if not locked:
+                logger.info("beat enqueue_ready 已有实例在跑，跳过本轮")
+                return {"queued": 0, "skipped": "already_running"}
+            try:
+                refresh_all_asset_status(conn)
+                queued = enqueue_ready_portfolios(conn)
+                conn.commit()
+            finally:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT pg_advisory_unlock(hashtext('bp.enqueue_ready'))"
+                    )
         logger.info("beat 巡检完成, 排队 %d 个组合", len(queued))
         return {"queued": len(queued)}
     except Exception as exc:  # noqa: BLE001
