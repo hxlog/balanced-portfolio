@@ -89,6 +89,8 @@ def gate(app: AppConfig, now: datetime | None = None) -> dict:
         ratio = (done / total) if total else 0.0
         if total and ratio >= COVERAGE_TARGET and not fallback_missing:
             logger.info("估值门控：%s 已完备 %d/%d (%.1f%%)", as_of, done, total, ratio * 100)
+            from .valuation_run import ping_valuation_revalidate
+            ping_valuation_revalidate()
             return {"status": "complete", "as_of": as_of, "done": done, "total": total}
 
         attempts = _attempts.get(as_of, 0)
@@ -102,6 +104,8 @@ def gate(app: AppConfig, now: datetime | None = None) -> dict:
         _attempts[as_of] = attempts + 1
         summary = run_valuation_ingest(conn, as_of=as_of)
         conn.commit()
+        from .valuation_run import ping_valuation_revalidate
+        ping_valuation_revalidate()
         logger.info("估值门控：第 %d 次抓取完成 %s", attempts + 1, summary)
         return {"status": "ingested", "attempt": attempts + 1, "summary": summary}
 

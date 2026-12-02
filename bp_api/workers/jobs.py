@@ -164,7 +164,13 @@ def run_refresh_crypto() -> dict:
         raise
 
 
-@celery_app.task(name="bp_api.enqueue_ready")
+@celery_app.task(
+    name="bp_api.enqueue_ready",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=3,
+)
 def run_enqueue_ready() -> dict:
     """定时(beat)巡检: 刷新资产状态 + 排队就绪组合的 T-1 自动更新。
 
@@ -184,4 +190,3 @@ def run_enqueue_ready() -> dict:
     except Exception as exc:  # noqa: BLE001
         logger.exception("beat enqueue_ready 失败")
         raise
-

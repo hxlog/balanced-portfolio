@@ -511,6 +511,9 @@ def _compute_premiums(
         idx_sym = INDEX_SYMBOL_MAP.get(variety)
         if not idx_sym:
             continue
+        # 先读清洗表、再读原始指数表，并**合并**两边结果：
+        # 旧逻辑只要清洗表有历史就 break，导致「清洗表最新只到 T-1、原始表已有 T」时
+        # 漏掉当日现货，premium 永远少一天（2026-12-02 CFFEX 事故根因）。
         for table in ("bp_quote_clean", "bp_index_quote_daily"):
             with conn.cursor() as cur:
                 cur.execute(f"""
@@ -519,15 +522,12 @@ def _compute_premiums(
                     ORDER BY trade_date
                 """, (idx_sym, trade_dates[0]))
                 rows = cur.fetchall()
-                if rows:
-                    for td, close_val in rows:
-                        if not is_trade_date_close_confirmed(td, now=wall, today=today):
-                            continue
-                        if close_val is not None and (variety, td) not in index_prices:
-                            index_prices[(variety, td)] = float(close_val)
-            if any((variety, td) in index_prices for td in trade_dates[:5]):
-                break  # 该表有数据则不用查下一张
-        # 任一目标日缺现货则尝试 akshare 补拉 (尤其最新期货日)
+            for td, close_val in rows:
+                if not is_trade_date_close_confirmed(td, now=wall, today=today):
+                    continue
+                if close_val is not None:
+                    index_prices.setdefault((variety, td), float(close_val))
+        # 两张表仍缺目标日时，才回退 akshare 补拉（最新期货日）
         missing = sum(1 for td in trade_dates if (variety, td) not in index_prices)
         if missing > 0:
             _ensure_index_data(conn, variety, index_prices, trade_dates, now=wall)
