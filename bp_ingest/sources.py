@@ -792,7 +792,13 @@ def _fetch_us_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataF
     """
     import akshare as ak  # noqa: PLC0415 - 延迟导入（生产 import 成本高）
 
-    df = ak.stock_us_daily(symbol=symbol.strip().upper())
+    # 中文名资产（标普500 等）映射到新浪美股代码；其余按美股 ticker 原样使用。
+    us_symbol = {
+        "标普500": ".INX",
+        "纳斯达克": ".IXIC",
+        "道琼斯": ".DJI",
+    }.get(symbol.strip(), symbol.strip().upper())
+    df = ak.stock_us_daily(symbol=us_symbol)
     if df is None or df.empty:
         return pd.DataFrame(columns=STANDARD_COLUMNS)
     df = _rename(df, {"date": "trade_date", "日期": "trade_date"})
@@ -908,7 +914,7 @@ AGGREGATE_CHAINS: dict[str, list[str]] = {
     "cn_index_em": ["cn_index_sina", "cn_index_tx", "index_tx"],
     "cn_index_em_px": ["cn_index_tx", "index_tx"],
     "hk_index_em": ["hk_index_sina"],
-    "global_index_em": ["global_index_sina"],
+    "global_index_em": ["global_index_sina", "us_sina"],
     "etf_em": ["etf_tx"],
     "crypto_yfinance": ["btc_cme_sina"],
 }
