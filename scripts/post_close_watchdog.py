@@ -44,7 +44,7 @@ SLO: dict[str, dict] = {
     "cffex": {"deadline": time(17, 0), "action": "cffex"},
     "a_stock": {"deadline": time(15, 35), "action": "restart_etl"},
     "etf": {"deadline": time(15, 40), "action": "restart_etl"},
-    "hk_stock": {"deadline": time(17, 0), "action": "restart_etl"},
+    "hk_stock": {"deadline": time(17, 15), "action": "restart_etl"},
     "legacy_index": {"deadline": time(17, 0), "action": "restart_etl"},
     "index_quotes": {"deadline": time(17, 30), "action": "index_quotes"},
     "index_valuation": {"deadline": time(17, 0), "action": "valuation"},
