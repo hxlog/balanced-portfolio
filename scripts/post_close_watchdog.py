@@ -41,14 +41,16 @@ CN = ZoneInfo("Asia/Shanghai")
 
 # dataset -> (deadline, 自愈动作)
 SLO: dict[str, dict] = {
+    # 截止时间 = bp_etl.registry.target_time（设计 SLA）+ 10 分钟缓冲；
+    # cffex/index_quotes/valuation 由官方/免费源发布时点决定。
     "cffex": {"deadline": time(17, 0), "action": "cffex"},
-    "a_stock": {"deadline": time(15, 35), "action": "restart_etl"},
-    "etf": {"deadline": time(15, 40), "action": "restart_etl"},
-    "hk_stock": {"deadline": time(17, 15), "action": "restart_etl"},
-    "legacy_index": {"deadline": time(17, 0), "action": "restart_etl"},
+    "a_stock": {"deadline": time(16, 40), "action": "restart_etl"},
+    "etf": {"deadline": time(16, 40), "action": "restart_etl"},
+    "hk_stock": {"deadline": time(17, 40), "action": "restart_etl"},
+    "legacy_index": {"deadline": time(16, 50), "action": "restart_etl"},
     "index_quotes": {"deadline": time(17, 30), "action": "index_quotes"},
     "index_valuation": {"deadline": time(17, 0), "action": "valuation"},
-    "fund_nav": {"deadline": time(21, 0), "action": "restart_etl"},
+    "fund_nav": {"deadline": time(21, 10), "action": "restart_etl"},
     "market_valuation": {"deadline": time(21, 30), "action": "market_valuation"},
     "mvi": {"deadline": time(23, 30), "action": "mvi"},
 }
