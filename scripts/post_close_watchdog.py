@@ -57,7 +57,7 @@ SLO: dict[str, dict] = {
 
 LOG_PATH = Path("/var/log/bp-watchdog.log")
 LATEST_PATH = Path("/var/log/bp-watchdog-latest.json")
-ETL_STALE_MINUTES = 20
+ETL_STALE_MINUTES = 45
 
 
 def now_cn() -> datetime:
