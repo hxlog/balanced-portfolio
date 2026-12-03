@@ -9,6 +9,7 @@ etf 数据集覆盖。真正没有新链路 owner 的是：
   - bond_csi_treasury（中债收益率）
   - crypto_yfinance（VOO/IEF/SGOV/TLT/VXUS/IAUM 等美股 ETF）
   - global_index_em（标普500 等全球指数）
+  - etf_em 中「v3 ETF 表没有、只存在于旧链」的少数 ETF（如 159399）
 
 本脚本只刷新「组合实际持有、且属于上述 source」的标的，抓取 + 清洗一次完成，
 通常在 1-3 分钟内结束（~20 个标的），保证组合能按最新完整交易日更新。
@@ -39,8 +40,12 @@ TARGET_SOURCES = (
 def _symbols(conn) -> list[str]:
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT DISTINCT symbol FROM bp_portfolio_asset"
-            " WHERE source = ANY(%s) ORDER BY symbol",
+            "SELECT DISTINCT a.symbol FROM bp_portfolio_asset a"
+            " WHERE a.source = ANY(%s)"
+            "    OR (a.source = 'etf_em' AND NOT EXISTS ("
+            "        SELECT 1 FROM bp_etf_quote_daily e WHERE e.etf_code = a.symbol"
+            "    ))"
+            " ORDER BY 1",
             (list(TARGET_SOURCES),),
         )
         return [row[0] for row in cur.fetchall()]

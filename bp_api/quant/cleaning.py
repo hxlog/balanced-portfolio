@@ -241,6 +241,23 @@ def _load_raw(
                 (symbol, source, adjust),
             )
             rows = cur.fetchall()
+            # 旧链 ETF 行落在 bp_index_quote_daily（source=etf_em），而 v3 ETF 行落在
+            # bp_etf_quote_daily；同一 etf_* source 需要**两张表合并**，否则
+            # 「旧链表已更新、v3 表没有」的 ETF 会一直停在 T-1（159399 事故）。
+            if source.startswith("etf_"):
+                cur.execute(
+                    "SELECT trade_date, open, high, low, close, volume"
+                    " FROM bp_index_quote_daily"
+                    " WHERE symbol = %s AND source = %s AND adjust = %s"
+                    " ORDER BY trade_date",
+                    (symbol, source, adjust),
+                )
+                seen_legacy = {r[0] for r in rows}
+                for extra in cur.fetchall():
+                    if extra[0] not in seen_legacy:
+                        rows.append(extra)
+                        seen_legacy.add(extra[0])
+                rows.sort(key=lambda r: r[0])
             # fallback source 补最新增量：先看同表全 source 的最新交易日；
             # 配置 source 落后时只追加其后的行，避免混入重复/旧数据。
             cur.execute(
@@ -250,6 +267,16 @@ def _load_raw(
             )
             latest_row = cur.fetchone()
             global_latest = latest_row[0] if latest_row else None
+            if source.startswith("etf_"):
+                cur.execute(
+                    "SELECT max(trade_date) FROM bp_index_quote_daily"
+                    " WHERE symbol = %s AND adjust = %s",
+                    (symbol, adjust),
+                )
+                legacy_latest = cur.fetchone()
+                if legacy_latest and legacy_latest[0] is not None:
+                    if global_latest is None or legacy_latest[0] > global_latest:
+                        global_latest = legacy_latest[0]
             local_latest = max((r[0] for r in rows), default=None)
             if global_latest is not None and (
                 local_latest is None or global_latest > local_latest
