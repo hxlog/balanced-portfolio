@@ -752,7 +752,10 @@ def _coverage_note(
     total = coverage.get("total")
     ratio = coverage.get("ratio")
     if covered is not None and total:
-        return f"覆盖 {int(covered)}/{int(total)}（{float(ratio or 0) * 100:.0f}%）"
+        note = f"覆盖 {int(covered)}/{int(total)}（{float(ratio or 0) * 100:.0f}%）"
+        if spec.key == "index_quotes":
+            note += "；中证官网 T+1 补全"
+        return note
     if ratio is not None:
         threshold = coverage_min if coverage_min is not None else 1.0
         return f"覆盖 {float(ratio) * 100:.0f}%（低于 {threshold:.0%}）"
