@@ -1,0 +1,48 @@
+# 2026-12-03 收盘后数据时效性事故复盘（含美股 ETF 数据污染 P0）
+
+## 现象
+18:20 用户反馈：除股指期货外，股票/基金/ETF/指数严重滞后，风险平价组合未更新到当日，估值页大部分停在 12-01。
+
+## 根因（按影响排序）
+
+### P0-1 美股 ETF 价格被 BTC 期货价污染（数据准确性）
+- `bp_ingest/sources.py` 的 `AGGREGATE_CHAINS['crypto_yfinance'] = ['btc_cme_sina']` 对**所有**使用该 source 的标的生效。
+- `crypto_yfinance` 同时承载 BTC-USD 与 VOO/IEF/TLT/SGOV/VXUS/IAUM/GLD 等美股 ETF；Yahoo 429 时降级源 `btc_cme_sina` 把 BTC 期货价（3,135~126,130）写进 ETF，生产累计 **23,495 行原始 + 23,487 行清洗**。
+- 影响：任何持有这些 ETF 的组合回测净值/风险指标失真；且每日仍在写入。
+- 修复：`fetch_with_fallback` 对非 BTC 标的仅允许 `us_sina`（新增新浪美股日线源，`akshare.stock_us_daily`）；BTC-USD 保留 CME 降级；新增回归测试 `test_source_fallback_symbols.py`；清除全部污染行并重建 clean；受影响的组合（28、47）强制重算。
+- 结果：VOO 679.17 / IEF 90.41 / TLT 79.80 / SGOV 100.42 / VXUS 81.06 / IAUM 36.49（2026-12-02，正确量级）；未使用的拼写错误资产 `VXUM` 已软删除。
+
+### P0-2 PostgreSQL idle-in-transaction 超时杀死 bp-etl（可用性）
+- 12-02 内存调优时设置了 `idle_in_transaction_session_timeout=120s`；但 `orchestrator.run_due/run_backlog` 在**外层连接的事务里**调用 `run_wave`（自身开连接、抓取可长达数十分钟），外层连接长时间 idle-in-transaction 被 PG 终止。
+- 结果：ETL 当天崩溃 148 次，港股/基金/ETF hfq/legacy 全部停在 12-01；a_stock/ETF bfq 在崩溃前已更新到 12-03。
+- 修复：PG 该参数恢复 0；`run_due` 改为「短事务算候选、波次在事务外跑」；`run_backlog` 在 `run_wave` 前 `conn.commit()`。
+
+### P1 估值页面 12-01（缓存）
+- 平安/中证估值已于 16:30 后写入 12-02/12-03，但 Next `cacheTag('valuation')` 未失效；`cacheLife('hours')` 使页面继续显示旧值。
+- 修复：`valuation_run` 落库后主动 `POST /api/revalidate/valuation`；cron 提前到 16:15/16:45/17:15…；页面现为 12-03。
+
+### P1 旧链 ETF 双表不一致（ETL 架构遗留）
+- 旧链 ETF 行写 `bp_index_quote_daily`（source=etf_em），v3 ETF 写 `bp_etf_quote_daily`；清洗只读后一表，导致 159399 等「只存在旧链」的 ETF 永远停在 T-1。
+- 修复：`cleaning._load_raw` 对 `etf_*` source 合并两张表（含 fallback 全局最新日）；`legacy_assets_refresh.py` 覆盖「v3 表没有的 etf_em」组合资产。
+
+### P1 legacy_index 波次过慢（拖累组合）
+- 旧 ingest 逐标的抓取，东财（etf_em/cn_index_em）被反爬时每个标的重试 4 次（约 40s），几百只 ETF 会把波次拖到数小时。
+- 修复（运维）：`BP_ETL_SKIP_DATASETS=legacy_index` 停用该慢波次；新增 `scripts/legacy_assets_refresh.py`（商品/债券/美股 ETF/全球指数，约 20 个组合实际持有标的，1-3 分钟）+ `/etc/cron.d/bp-legacy-assets`（16:30/21:30）；指数由 `index_quotes_free` 覆盖；ETF 由 `bp_etl etf` 数据集覆盖。
+
+### P2 指数行情同日覆盖（免费源物理上限）
+- 腾讯/新浪可覆盖 A 股主要代码（同日 211/481 跟踪指数）；930/931/932/H3 系列只能等中证官网 T+1（约 18:00 后才发布前一日）。东财直连/relay 均被反爬。
+- 处理：不以伪造补齐；freshness note 明确「同日免费源 + 中证官网 T+1」；每日 09:30 审计按 T+1 口径（≥99%）判定。
+
+## 新增的时效性保障（SLO + 看门狗）
+- SLO 与 `bp_etl.registry.target_time` 对齐（见 `docs/ops/2026-12-03-post-close-slo.md`）。
+- `scripts/post_close_watchdog.py`：每 10 分钟（15:15-22:45）检查 8 类数据 + 组合；落后时执行安全自愈（重启 ETL / 估值 / CFFEX / 市场估值 / MVI；指数行情交 cron），动作 10-30 分钟冷却并与 cron 共用 flock。
+- `/etc/cron.d/bp-watchdog` 已安装；`/var/log/bp-watchdog-latest.json` 保存最近一次报告。
+
+## 当日最终状态（19:20）
+- 行情/估值/CFFEX：a_stock、hk_stock、etf、cffex、index_valuation 均为 2026-12-03；指数行情同日 211/481（T+1 由中证官网补全）；fund_nav 12-01（20:00 后抓 12-02）；MVI 12-02（23:50 重算）。
+- 组合：15/21 已到 12-03；19/20/24/28/47 正在按队列回测（美股 12-03 尚未收盘，12-02 为最新完整日）；完成后自动到 12-02/12-03。
+
+## 待办
+- 20:00 后确认 fund_nav 12-02；23:50 后确认 MVI 12-03。
+- 明日验证 watchdog 是否按 SLO 自动修复（关注 legacy-assets cron 16:30、portfolio-clean 15-22 窗口）。
+- 长期：4C8G 或拆库；为 ETL 增加「按源熔断」以进一步缩短失败重试时间。
