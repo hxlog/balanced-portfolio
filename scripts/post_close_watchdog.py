@@ -74,9 +74,31 @@ def _pm2_restart(name: str) -> dict:
         return {"action": f"pm2 restart {name}", "ok": False, "detail": str(exc)[:300]}
 
 
-def _run(args: list[str], action: str, *, timeout: int = 1800) -> dict:
+STAMP_DIR = Path("/tmp")
+
+
+def _cooldown_ok(action: str, seconds: int) -> bool:
+    """动作冷却，避免看门狗与 cron 重复劳动。"""
+    stamp = STAMP_DIR / f"bp-watchdog-{action}.stamp"
+    try:
+        if stamp.exists() and (datetime.now().timestamp() - stamp.stat().st_mtime) < seconds:
+            return False
+    except OSError:
+        pass
+    try:
+        stamp.write_text(str(int(datetime.now().timestamp())), encoding="utf-8")
+    except OSError:
+        pass
+    return True
+
+
+def _run(args: list[str], action: str, *, timeout: int = 1800,
+         lock: str | None = None) -> dict:
     env = dict(os.environ)
     env.setdefault("BP_LOG_LEVEL", "INFO")
+    if lock:
+        # 与 cron 共用 flock：已有任务在跑时直接跳过，不排队也不并发。
+        args = ["flock", "-n", lock] + args
     try:
         proc = subprocess.run(
             args, cwd=str(ROOT), env=env, timeout=timeout,
@@ -89,8 +111,9 @@ def _run(args: list[str], action: str, *, timeout: int = 1800) -> dict:
 
 
 def _etl_last_run(conn) -> datetime | None:
+    """最近一次 ETL 活动时间：进行中的波次 started_at 也算「有推进」。"""
     with conn.cursor() as cur:
-        cur.execute("SELECT max(finished_at) FROM bp_etl_run")
+        cur.execute("SELECT greatest(max(started_at), max(finished_at)) FROM bp_etl_run")
         row = cur.fetchone()
     value = row[0] if row else None
     if value is None:
@@ -122,8 +145,9 @@ def collect(conn, now: datetime) -> tuple[list[dict], list[str]]:
 
     payload = build_payload(conn, now=now)
     items = payload.get("data") or []
-    latest_complete = payload.get("latest_complete_date")
-    expected = payload.get("expected_date")
+    meta = payload.get("meta") or {}
+    latest_complete = meta.get("latest_complete_date") or payload.get("latest_complete_date")
+    expected = meta.get("expected_date") or payload.get("expected_date")
     report: list[dict] = []
     breaches: list[str] = []
     for item in items:
@@ -139,7 +163,8 @@ def collect(conn, now: datetime) -> tuple[list[dict], list[str]]:
         ok = bool(as_of and expected and as_of >= expected)
         # index_quotes 的 as_of 已是当日但同日免费源覆盖可能不足：按覆盖率给出子状态。
         if key == "index_quotes" and ok:
-            ratio = float(coverage.get("ratio") or same_day_ratio or 0.0)
+            meta_cov = item.get("coverage") or {}
+            ratio = float(meta_cov.get("ratio") or same_day_ratio or 0.0)
             if ratio and ratio < 0.6:
                 ok = False
                 item_note = f"同日免费源覆盖 {ratio:.0%}"
@@ -178,7 +203,7 @@ def remediate(conn, report: list[dict], now: datetime, dry_run: bool) -> list[di
         item["breach"] and SLO[item["dataset"]]["action"] == "restart_etl"
         for item in report
     )
-    if need_restart and etl_stale:
+    if need_restart and etl_stale and _cooldown_ok("restart-etl", 1200):
         if dry_run:
             return [{"action": "pm2 restart bp-etl", "ok": True, "detail": "dry-run"}]
         actions.append(_pm2_restart("bp-etl"))
@@ -190,34 +215,43 @@ def remediate(conn, report: list[dict], now: datetime, dry_run: bool) -> list[di
         action = SLO[key]["action"]
         if action == "restart_etl":
             continue  # 由上面的 ETL 判断统一处理
+        if action == "index_quotes":
+            # 指数行情由 /etc/cron.d/bp-index-quotes-free 每 15 分钟跑一次；
+            # 看门狗只报告同日免费源覆盖，不重复启动长任务（会与 cron 抢资源）。
+            actions.append({"action": "index_quotes (cron-owned)",
+                            "ok": True, "detail": "由 bp-index-quotes-free cron 负责"})
+            continue
         if dry_run:
             actions.append({"action": action, "ok": True, "detail": "dry-run"})
             continue
         if action == "cffex":
+            if not _cooldown_ok("cffex", 600):
+                continue
             actions.append(_run(
                 [sys.executable, "-m", "bp_ingest", "cffex-incremental"],
-                "cffex-incremental", timeout=900,
+                "cffex-incremental", timeout=900, lock="/tmp/bp-cffex.lock",
             ))
         elif action == "valuation":
+            if not _cooldown_ok("valuation", 1800):
+                continue
             actions.append(_run(
                 [sys.executable, "-m", "bp_ingest.valuation_run", "--skip-if-complete"],
                 "valuation_run --skip-if-complete", timeout=1800,
-            ))
-        elif action == "index_quotes":
-            actions.append(_run(
-                [sys.executable, "scripts/index_quotes_free.py",
-                 "--source", "cn_index_tx", "cn_index_sina", "csindex_perf", "csindex_oss"],
-                "index_quotes_free", timeout=1800,
+                lock="/tmp/bp-valuation.lock",
             ))
         elif action == "market_valuation":
+            if not _cooldown_ok("market-valuation", 1800):
+                continue
             actions.append(_run(
                 [sys.executable, "-m", "bp_ingest.market_valuation"],
-                "market_valuation", timeout=600,
+                "market_valuation", timeout=600, lock="/tmp/bp-bp-market-valuation.lock",
             ))
         elif action == "mvi":
+            if not _cooldown_ok("mvi", 1800):
+                continue
             actions.append(_run(
                 [sys.executable, "scripts/compute_mvi.py"],
-                "compute_mvi", timeout=900,
+                "compute_mvi", timeout=900, lock="/tmp/bp-bp-mvi.lock",
             ))
     return actions
 
