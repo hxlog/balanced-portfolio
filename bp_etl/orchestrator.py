@@ -569,9 +569,13 @@ class Orchestrator:
 
         now = now or self._now_fn()
         outcomes: list[WaveResult] = []
+        # 只在一个短事务里计算「到期候选」；真正的抓取（run_wave 各自开连接、可能
+        # 耗时数十分钟）放到事务外执行。此前把 run_wave 放在 with conn 内会让外层
+        # 连接长时间 idle-in-transaction，一旦设置了 idle_in_transaction_session_timeout
+        # 就会被 PostgreSQL 杀掉（2026-12-03 ETL 连续崩溃事故根因）。
+        candidates: list[tuple[_time, str, str, date]] = []
         with self._conn_factory() as conn:
             confirmed: dict[str, date | None] = {}
-            candidates: list[tuple[_time, str, str, date]] = []
             skipped = self._skipped_datasets()
             for name, runner in self.runners.items():
                 if name in skipped:
@@ -594,17 +598,17 @@ class Orchestrator:
                         continue
                     target = runner.spec.target_time.get(adjust) or _time(23, 59)
                     candidates.append((target, name, adjust, trade_date))
-            candidates.sort(key=lambda item: (item[0], item[1]))
-            for _target, name, adjust, trade_date in candidates:
-                outcome = self.run_wave(
-                    name, adjust, trade_date=trade_date, wave=1, now=now, force=force
-                )
-                outcomes.append(outcome)
-                key = (name, adjust)
-                if not outcome.ok and not outcome.skipped:
-                    self._last_retry[key] = now + (outcome.next_retry_in or RETRY_INITIAL)
-                else:
-                    self._last_retry.pop(key, None)
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        for _target, name, adjust, trade_date in candidates:
+            outcome = self.run_wave(
+                name, adjust, trade_date=trade_date, wave=1, now=now, force=force
+            )
+            outcomes.append(outcome)
+            key = (name, adjust)
+            if not outcome.ok and not outcome.skipped:
+                self._last_retry[key] = now + (outcome.next_retry_in or RETRY_INITIAL)
+            else:
+                self._last_retry.pop(key, None)
         return outcomes
 
     def run_backlog(
@@ -689,6 +693,9 @@ class Orchestrator:
                             )
                             conn.commit()
                             continue
+                        # run_wave 自开连接；先把外层的对账事务提交掉，
+                        # 否则波次运行期间外层连接 idle-in-transaction 会被 PG 超时杀掉。
+                        conn.commit()
                         outcomes.append(
                             self.run_wave(
                                 name, adjust, trade_date=trade_date,
