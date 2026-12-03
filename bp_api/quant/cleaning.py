@@ -114,6 +114,16 @@ _LEGACY_RAW_TABLE: dict[str, tuple[str, str]] = {
     "etf_em": ("bp_etf_quote_daily", "etf_code"),
     "etf_sina": ("bp_etf_quote_daily", "etf_code"),
     "etf_tx": ("bp_etf_quote_daily", "etf_code"),
+    # 指数行情同样存在「配置 source 落后、fallback source 已更新」的情况：
+    # 东财被反爬时 cn_index_em 停更，但 cn_index_sina/cn_index_tx 已有当日行；
+    # clean 若不合并就会让指数类组合资产停在 T-1（2026-12-03 dashboard 滞后根因之一）。
+    # 指数各源 close 为同一指数点位口径，合并安全；ETF hfq 的 fallback 行由 ETL
+    # anchors 重锚到主源基准，实测 510050 各源 close 连续（4.4510/4.4645/4.4555/4.3714/4.3508）。
+    "cn_index_em": ("bp_index_quote_daily", "symbol"),
+    "cn_index_sina": ("bp_index_quote_daily", "symbol"),
+    "cn_index_tx": ("bp_index_quote_daily", "symbol"),
+    "hk_index_em": ("bp_index_quote_daily", "symbol"),
+    "hk_index_tx": ("bp_index_quote_daily", "symbol"),
 }
 
 
