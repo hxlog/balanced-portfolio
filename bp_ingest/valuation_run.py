@@ -68,10 +68,19 @@ def run(cli_as_of: date | None = None, *, skip_if_complete: bool = False) -> dic
         ping_valuation_revalidate()
         logger.info("估值已完备，跳过本轮抓取")
         return {"status": "complete", "skipped": True}
+    from .valuation_job import theoretical_latest_trade_date
+
     app = load_config()
     with connect(app.db) as conn:
         conn.autocommit = False
-        summary = run_valuation_ingest(conn, as_of=cli_as_of)
+        # 平安 updateDate 在次日开盘前会滚到「今天」但数据仍是上一交易日快照；
+        # 显式指定 --as-of 的回填不受限制，日常调度只允许写到最近已确认交易日。
+        max_trade_date = (
+            None if cli_as_of is not None else theoretical_latest_trade_date(conn)
+        )
+        summary = run_valuation_ingest(
+            conn, as_of=cli_as_of, max_trade_date=max_trade_date
+        )
         conn.commit()
     ping_valuation_revalidate()
     return summary

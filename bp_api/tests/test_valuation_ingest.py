@@ -409,3 +409,18 @@ def test_ingest_empty_and_fetch_failure(conn):
     assert len(failed["errors"]) == 1
     assert "network down" in failed["errors"][0]
     assert _count(conn, "bp_index_master", f"{TEST_PREFIX}%") == 0
+
+# ---------------------------------------------------------------------
+# 9. 未来日期保护：updateDate 已滚到次日但数据未产生时不写未来行
+#    （2026-12-04 09:00 平安返回 updateDate=20261204，导致 12-04 行早于开盘写入）
+# ---------------------------------------------------------------------
+def test_ingest_skips_update_date_after_confirmed_trade_date(conn):
+    details = [_detail_row("T3FUT1", "Future Guard Index", update_date="20261114")]
+    summary = run_valuation_ingest(
+        conn,
+        fetch=_fake_fetch(details),
+        max_trade_date=date(2026, 11, 13),
+    )
+    assert summary.get("future_skipped", 0) >= 1
+    assert _count(conn, "bp_index_valuation_daily", "T3FUT1") == 0
+    assert _count(conn, "bp_index_valuation_series", "T3FUT1") == 0
