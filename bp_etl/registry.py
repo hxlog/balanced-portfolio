@@ -202,8 +202,10 @@ REGISTRY: dict[str, DatasetSpec] = {
         universe="hk_stock_master", coverage_kind="stock", close_confirm="HK",
         schedule_start={"bfq": time(16, 15), "hfq": time(16, 15)},
         target_time={"bfq": time(16, 30), "hfq": time(17, 30)},
-        # 港股可交易子集约占主数据 97%（长期停牌/退市代码无行情）；无限追赶继续补缺
-        escalate_after=timedelta(hours=2), coverage_min=0.97, max_workers=6,
+        # 港股停牌/半日市常见：按上一交易日活跃子集计，0.96 容忍约 4% 当日停牌
+        # （实测 2026-12-04 有 98/2688 只停牌，覆盖率 0.9636）。低于 0.96 说明
+        # 是批量抓取失败而非停牌，仍会触发无限追赶。
+        escalate_after=timedelta(hours=2), coverage_min=0.96, max_workers=6,
     ),
     "etf": DatasetSpec(
         name="etf", table="bp_etf_quote_daily", key_column="etf_code",

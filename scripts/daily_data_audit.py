@@ -6,7 +6,7 @@
 用户要求「每天 09:30 出体检报告，异常写 bp_etl_quality_issue」；阈值参考
 docs/superpowers/specs/2026-11-23-unified-market-etl-design.md §8 与
 docs/design/2026-11-27-unified-redesign/data-timeliness-plan.md §5：
-- A 股 ≥0.995、ETF ≥0.96、港股 ≥0.97、基金 ≥0.90（与 bp_etl.registry 同口径）；
+- A 股 ≥0.995、ETF ≥0.96、港股 ≥0.96、基金 ≥0.90（与 bp_etl.registry 同口径）；
 - 跟踪指数行情 ≥0.99、指数估值 ≥0.99、MVI 最新周有值、CFFEX 当日有值；
 - 近 5 年每年交易日覆盖 ≥99.5%（≈242/243；CN 交易日历分母，当年按 YTD）；
 - clean 与 raw 最大日期差 ≤0 天；跨源 PE 相对偏差 <5%；backlog < 1000；

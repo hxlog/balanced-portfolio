@@ -407,6 +407,11 @@ class Orchestrator:
         else:
             result.next_retry_in = retry_interval(result.wave)
             if self._write_enabled:
+                # 对账：本波已入库的标的不再属于 backlog。否则「后来补上」的条目
+                # 会永久重试（2026-12-04 港股 backlog 膨胀到 1,455 条，其中 1,235 条已有数据）。
+                satisfied = [code for code in codes if code not in set(missing)]
+                if satisfied:
+                    clear_backlog(conn, spec.name, trade_date, result.adjust, satisfied)
                 upsert_backlog(
                     conn,
                     dataset=spec.name,
