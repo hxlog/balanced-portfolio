@@ -46,3 +46,8 @@
 - 20:00 后确认 fund_nav 12-02；23:50 后确认 MVI 12-03。
 - 明日验证 watchdog 是否按 SLO 自动修复（关注 legacy-assets cron 16:30、portfolio-clean 15-22 窗口）。
 - 长期：4C8G 或拆库；为 ETL 增加「按源熔断」以进一步缩短失败重试时间。
+## 2026-12-05 补充修复（12-04 数据验收时发现）
+1. **腾讯 `ifzq.gtimg.cn` 被 WAF 501**：legacy `etf_tx`/`index_tx` 降级源全部拿不到数据（159399 等只存在旧链的 ETF 卡在 12-03）。改用 `web.ifzq.gtimg.cn` 后恢复；159399 已到 12-04。
+2. **汇率无人更新**：旧链退役后 `fx_sina` 没有 owner，HKDCNY/USDCNY 落后 1-2 天，导致 HSTECH/标普500 清洗无法推进。已把 `fx_sina` 全部汇率标的并入 `scripts/legacy_assets_refresh.py`（抓取+清洗），并增加 **06:30（周二至周六）** 与 **06:40** portfolio-clean，覆盖美股收盘后的数据到达。
+3. **12-05 开盘前估值未来行**已确认未再发生（09:00 cron 写入 0 行 12-05），`max_trade_date` 保护生效。
+4. 12-04 全站数据：a股/港股/ETF/基金/指数估值/MVI/CFFEX 均 12-04；指数行情同日 423/481（88%）；组合 16/21 到 12-04，其余 5 个在 14:40 已排队重算（159399/HSTECH/标普500/US ETF 均已补齐 12-04）。
