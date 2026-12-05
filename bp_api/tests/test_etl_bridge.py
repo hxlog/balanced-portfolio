@@ -42,11 +42,13 @@ def test_load_raw_routes_etl_sources_to_v3_tables() -> None:
     assert not df.empty
     sql, params = conn.queries[0]
     assert "FROM bp_stock_quote_daily" in sql
+    assert "close > 0" in sql
     assert params == ("600036", "hfq")
     conn2 = FakeConn([[]])
     cleaning._load_raw(conn2, "510300", "etl_etf", "hfq")
     sql2, params2 = conn2.queries[0]
     assert "FROM bp_etf_quote_daily" in sql2 and "etf_code" in sql2
+    assert "close > 0" in sql2
     assert params2 == ("510300", "hfq")
 
 
@@ -55,6 +57,7 @@ def test_load_raw_keeps_legacy_table_for_old_sources() -> None:
     cleaning._load_raw(conn, "000300", "cn_index_em", "bfq")
     sql, params = conn.queries[0]
     assert "bp_index_quote_daily" in sql
+    assert "close > 0" in sql
     assert params == ("000300", "cn_index_em", "bfq")
 
 

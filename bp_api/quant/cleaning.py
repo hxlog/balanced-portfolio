@@ -228,7 +228,8 @@ def _load_raw(
             table, key_column = etl_target
             cur.execute(
                 f"SELECT trade_date, open, high, low, close, volume FROM {table}"
-                f" WHERE {key_column} = %s AND adjust = %s ORDER BY trade_date",
+                f" WHERE {key_column} = %s AND adjust = %s AND close > 0"
+                " ORDER BY trade_date",
                 (symbol, adjust),
             )
             rows = cur.fetchall()
@@ -237,7 +238,7 @@ def _load_raw(
             cur.execute(
                 f"SELECT trade_date, open, high, low, close, volume FROM {table}"
                 f" WHERE {key_column} = %s AND source = %s AND adjust = %s"
-                " ORDER BY trade_date",
+                " AND close > 0 ORDER BY trade_date",
                 (symbol, source, adjust),
             )
             rows = cur.fetchall()
@@ -249,7 +250,7 @@ def _load_raw(
                     "SELECT trade_date, open, high, low, close, volume"
                     " FROM bp_index_quote_daily"
                     " WHERE symbol = %s AND source = %s AND adjust = %s"
-                    " ORDER BY trade_date",
+                    " AND close > 0 ORDER BY trade_date",
                     (symbol, source, adjust),
                 )
                 seen_legacy = {r[0] for r in rows}
@@ -284,7 +285,7 @@ def _load_raw(
                 if local_latest is None:
                     cur.execute(
                         f"SELECT trade_date, open, high, low, close, volume FROM {table}"
-                        f" WHERE {key_column} = %s AND adjust = %s"
+                        f" WHERE {key_column} = %s AND adjust = %s AND close > 0"
                         " ORDER BY trade_date",
                         (symbol, adjust),
                     )
@@ -292,7 +293,7 @@ def _load_raw(
                     cur.execute(
                         f"SELECT trade_date, open, high, low, close, volume FROM {table}"
                         f" WHERE {key_column} = %s AND adjust = %s"
-                        " AND trade_date > %s ORDER BY trade_date",
+                        " AND close > 0 AND trade_date > %s ORDER BY trade_date",
                         (symbol, adjust, local_latest),
                     )
                 seen = {r[0] for r in rows}
@@ -311,6 +312,7 @@ def _load_raw(
                 SELECT trade_date, open, high, low, close, volume
                 FROM bp_index_quote_daily
                 WHERE symbol = %s AND source = %s AND adjust = %s
+                  AND close > 0
                 ORDER BY trade_date
                 """,
                 (symbol, source, adjust),
