@@ -85,4 +85,4 @@
 - 原始股票行情仍有 **105,287 行** `high<close` / `low>close` / `high<open` 等不一致（新浪港股等免费源对停牌/集合竞价日的 high/low 与 close 不一致，非解析 bug）；
   已用 `high=GREATEST(high,open,low,close)`、`low=LEAST(low,open,high,close)` 归一化（41s），剩余非法 0 行。
 - `bp_etl.writer.write_bars` 增加同样归一化（close 不变），新数据不再产生 high/low 越界；`test_etl_writer` 增加回归用例。
-- `bp_etl_quality_issue` 历史积压 30,093 条：`high_lt_close`/`low_gt_close`/`non_positive_price` 全部标记 resolved（数据已修复），超 1 天的历史事故告警归档；当前仅留 9 条近两日告警待下轮审计复核。
+- `bp_etl_quality_issue` 历史积压 30,093 条：`high_lt_close`/`low_gt_close`/`non_positive_price` 全部标记 resolved（数据已修复），超 1 天的历史事故告警归档；复核后仅留 4 条重复性 warn（return_jump/pe_cross_source），无 error。
