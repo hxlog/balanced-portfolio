@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { Suspense } from "react";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import "katex/dist/katex.min.css";
@@ -115,12 +116,14 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
         />
         <Providers>
-          <AuthProvider>
-            <Navbar />
-            <main className="flex-1 flex flex-col min-w-0">{children}</main>
-            <BackToTop />
-            <Toaster />
-          </AuthProvider>
+          <Suspense fallback={null}>
+            <AuthProvider>
+              <Navbar />
+              <main className="flex-1 flex flex-col min-w-0">{children}</main>
+              <BackToTop />
+              <Toaster />
+            </AuthProvider>
+          </Suspense>
           <footer className="border-t border-border py-8 text-center text-sm text-muted-foreground mt-auto">
             <div className="container mx-auto max-w-[1600px] md:px-4 sm:px-6 flex flex-col items-center gap-3">
               <p className="leading-relaxed max-w-2xl">
