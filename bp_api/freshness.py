@@ -379,6 +379,7 @@ def record_freshness(
     source: Optional[str] = None,
     expected_date: Optional[dt.date] = None,
     meta: Optional[dict[str, Any]] = None,
+    allow_rewind: bool = False,
 ) -> bool:
     """UPSERT 一类数据的新鲜度（幂等）。
 
@@ -410,8 +411,10 @@ def record_freshness(
         if effective_as_of is None:
             effective_as_of = existing_as_of
         elif existing_as_of is not None and effective_as_of < existing_as_of:
-            # 只有显式错误/不可用状态允许回退日期；正常状态只前进
-            if status_value in ("ok", "lagging", "stale"):
+            # 只有显式错误/不可用状态允许回退日期；正常状态只前进。
+            # allow_rewind：仅用于「纠正未来日期」等数据修正（由 sync_derived_freshness
+            # 在存量 as_of > 今天时传入），其余情况绝不倒退。
+            if status_value in ("ok", "lagging", "stale") and not allow_rewind:
                 effective_as_of = existing_as_of
 
         cur.execute(
@@ -539,13 +542,23 @@ def sync_derived_freshness(
     """
     keys = tuple(datasets) if datasets else DATASET_KEYS
     derived = derive_as_of(conn)
+    stored = load_stored_rows(conn)
+    today = dt.date.today()
     results: dict[str, bool] = {}
     for key in keys:
         value = derived.get(_SPEC_BY_KEY[key].derive_key if key in _SPEC_BY_KEY else key)
         if value is None:
             results[key] = False
             continue
-        results[key] = record_freshness(conn, key, value, source="derived")
+        # 数据修正场景（例如开盘前误写未来估值行被清理）：存量 as_of 是未来日期
+        # 而源表已回落到今天及以前时，允许回退，否则徽标会永远停在未来日期。
+        stored_as_of = (stored.get(key) or {}).get("as_of")
+        allow_rewind = bool(
+            isinstance(stored_as_of, dt.date) and stored_as_of > today and value <= today
+        )
+        results[key] = record_freshness(
+            conn, key, value, source="derived", allow_rewind=allow_rewind
+        )
     return results
 
 

@@ -579,3 +579,44 @@ def test_stored_missing_ignored_when_derived_newer() -> None:
     )
     assert item["as_of"] == "2026-11-27"
     assert item["status"] == "ok", item
+
+def test_record_freshness_allow_rewind_for_future_date_correction() -> None:
+    """存量 as_of 是未来日期（开盘前误写）时，允许被源表真实日期纠正。"""
+    today = dt.date.today()
+    conn = FakeConn(table=True, as_of=today + dt.timedelta(days=1))
+    assert (
+        freshness.record_freshness(
+            conn, "index_valuation", today, allow_rewind=True
+        )
+        is True
+    )
+    insert = [item for item in conn.statements if "INSERT INTO bp_data_freshness" in item[0]]
+    assert insert[-1][1][2] == today
+
+
+def test_sync_derived_freshness_rewinds_only_future_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict] = []
+    today = dt.date.today()
+
+    monkeypatch.setattr(
+        freshness,
+        "derive_as_of",
+        lambda conn: {"index_valuation": today, "mvi": today},
+    )
+    monkeypatch.setattr(
+        freshness,
+        "load_stored_rows",
+        lambda conn: {
+            "index_valuation": {"as_of": today + dt.timedelta(days=1)},
+            "mvi": {"as_of": today - dt.timedelta(days=1)},
+        },
+    )
+    monkeypatch.setattr(
+        freshness,
+        "record_freshness",
+        lambda conn, key, value, **kw: captured.append({"key": key, **kw}) or True,
+    )
+    freshness.sync_derived_freshness(SimpleNamespace(), ("index_valuation", "mvi"))
+    by_key = {item["key"]: item for item in captured}
+    assert by_key["index_valuation"]["allow_rewind"] is True
+    assert by_key["mvi"]["allow_rewind"] is False
