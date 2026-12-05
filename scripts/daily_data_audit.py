@@ -852,7 +852,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
         format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
     )
-    reference = date.fromisoformat(args.date) if args.date else date.today()
+    if args.date:
+        reference = date.fromisoformat(args.date)
+    else:
+        # 09:30 体检的是「上一交易日」：A 股 15:10 才收盘确认，若直接用 today
+        # 会把尚未产生的当日数据判成 error（2026-12-04 09:30 实测全站误报）。
+        now_cn = datetime.now(timezone(timedelta(hours=8)))
+        reference = now_cn.date()
+        if (now_cn.hour, now_cn.minute) < (15, 10):
+            reference -= timedelta(days=1)
     from bp_ingest.config import load_config  # noqa: PLC0415
     from bp_ingest.db import connect  # noqa: PLC0415
 
