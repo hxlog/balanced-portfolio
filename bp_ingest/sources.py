@@ -519,7 +519,9 @@ def _fetch_tx_kline(
 
     fq = {"bfq": "", "qfq": "qfq", "hfq": "hfq", "": ""}.get(adjust, adjust)
     code = _tx_market_prefix(symbol)
-    url = "https://ifzq.gtimg.cn/appstock/app/fqkline/get"
+    # 2026-12-05 起 ifzq.gtimg.cn 被腾讯 WAF 返回 501 拦截页；web.ifzq.gtimg.cn
+    # 为同一接口的可用入口（实测 ETF/指数均 200）。
+    url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 
     frames: list[pd.DataFrame] = []
     page_end = end
