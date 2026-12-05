@@ -924,8 +924,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ email, password, otp_code }),
     }),
-  restoreSession: () =>
-    sessionFetch<AuthProfile & { token?: string }>("/api/session"),
+  restoreSession: async () => {
+    const restored = await sessionFetch<
+      AuthProfile & { token?: string; authenticated?: boolean }
+    >("/api/session");
+    if (restored.authenticated === false) {
+      throw new Error("未登录");
+    }
+    return restored;
+  },
   logoutSession: () =>
     sessionFetch<{ ok: boolean }>("/api/session", { method: "DELETE" }),
   refreshSession: () => {

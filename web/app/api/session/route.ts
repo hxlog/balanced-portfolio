@@ -34,9 +34,12 @@ export async function POST(request: NextRequest) {
 }
 
 export async function GET() {
+  // 未登录返回 200 + authenticated=false：浏览器对 401 fetch 会在 console 打
+  // "Failed to load resource"，首页此前唯一的 console error 即来自这里。
+  // 客户端 api.restoreSession 会识别 authenticated=false 并抛错，调用方语义不变。
   const token = await readSessionToken();
   if (!token) {
-    return NextResponse.json({ detail: "未登录" }, { status: 401 });
+    return NextResponse.json({ authenticated: false });
   }
   const res = await fetch(`${apiBase()}/api/auth/me`, {
     headers: { Authorization: `Bearer ${token}` },
@@ -44,9 +47,12 @@ export async function GET() {
   const profile = await res.json().catch(() => ({}));
   if (!res.ok) {
     await clearSessionToken();
+    if (res.status === 401 || res.status === 403) {
+      return NextResponse.json({ authenticated: false });
+    }
     return NextResponse.json(profile, { status: res.status });
   }
-  return NextResponse.json({ ...profile, token });
+  return NextResponse.json({ ...profile, token, authenticated: true });
 }
 
 export async function DELETE() {
