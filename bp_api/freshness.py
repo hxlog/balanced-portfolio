@@ -768,10 +768,17 @@ def _coverage_note(
         note = f"覆盖 {int(covered)}/{int(total)}（{float(ratio or 0) * 100:.0f}%）"
         if spec.key == "index_quotes":
             note += "；中证官网 T+1 补全"
+        elif spec.key == "hk_stock" and float(ratio or 0) < 1.0:
+            # 港股分母含长期停牌/已退市标的（如 2026-01-05 后无成交的 98 只），
+            # 覆盖率天然到不了 100%，note 里注明避免误读为「行情没更新」。
+            note += "；含长期停牌标的"
         return note
     if ratio is not None:
         threshold = coverage_min if coverage_min is not None else 1.0
-        return f"覆盖 {float(ratio) * 100:.0f}%（低于 {threshold:.0%}）"
+        note = f"覆盖 {float(ratio) * 100:.0f}%（低于 {threshold:.0%}）"
+        if spec.key == "hk_stock":
+            note += "；含长期停牌标的"
+        return note
     return "覆盖率不足"
 
 

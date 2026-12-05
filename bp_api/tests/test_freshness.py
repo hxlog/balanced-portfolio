@@ -620,3 +620,10 @@ def test_sync_derived_freshness_rewinds_only_future_rows(monkeypatch: pytest.Mon
     by_key = {item["key"]: item for item in captured}
     assert by_key["index_valuation"]["allow_rewind"] is True
     assert by_key["mvi"]["allow_rewind"] is False
+
+def test_coverage_note_hk_mentions_suspended() -> None:
+    note = freshness._coverage_note(
+        freshness._SPEC_BY_KEY["hk_stock"],
+        {"covered": 2591, "total": 2713, "ratio": 0.955},
+    )
+    assert "长期停牌" in note
