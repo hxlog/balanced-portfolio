@@ -479,7 +479,8 @@ def test_coverage_threshold_is_per_dataset_not_blanket_99pct() -> None:
     assert _coverage_item("fund_nav", 0.90)["status"] == "ok"
     assert _coverage_item("etf", 0.96)["status"] == "ok"
     assert _coverage_item("etf", 0.959)["status"] == "lagging"
-    assert _coverage_item("hk_stock", 0.966)["status"] == "lagging"
+    assert _coverage_item("hk_stock", 0.96)["status"] == "ok"
+    assert _coverage_item("hk_stock", 0.959)["status"] == "lagging"
     assert _coverage_item("a_stock", 0.99)["status"] == "lagging"
     assert _coverage_item("a_stock", 0.995)["status"] == "ok"
     # 指数类别没有 registry 条目：保持 0.99

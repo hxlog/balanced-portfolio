@@ -33,7 +33,8 @@ def test_thresholds_match_registry() -> None:
     from bp_etl.registry import REGISTRY
 
     assert ada.COVERAGE_THRESHOLDS["a_stock"] == REGISTRY["a_stock"].coverage_min == 0.995
-    assert ada.COVERAGE_THRESHOLDS["hk_stock"] == REGISTRY["hk_stock"].coverage_min == 0.97
+    # 港股停牌常见：按活跃子集 0.96（2026-12-04 实测 98/2688 只停牌）
+    assert ada.COVERAGE_THRESHOLDS["hk_stock"] == REGISTRY["hk_stock"].coverage_min == 0.96
     assert ada.COVERAGE_THRESHOLDS["etf"] == REGISTRY["etf"].coverage_min == 0.96
     assert ada.COVERAGE_THRESHOLDS["fund_nav"] == REGISTRY["fund_nav"].coverage_min == 0.90
     assert ada.COVERAGE_THRESHOLDS["index_quotes"] == 0.99
