@@ -62,3 +62,12 @@
 - **验收**：`/`、`/valuation`、`/valuation/000016`、`/dashboard` 控制台 **0 error / 0 warning**；`/dashboard?mode=basket` 无登录误报、h1=一篮子资产；
   `/valuation/000016` 成分/Top10、PB、收益率分布、跟踪基金均在；`/valuation` 显示 2026-12-04 与 MVI/Valuation Band。
 - 提交：`d5a1651`（session 200）、`17b7dac`（Navbar-only Suspense）、`8717291`（umami hydration 后注入）。
+
+## 2026-12-05 补充：10Y 国债收益率回补与估值脏数据清理
+
+- **10Y 缺口**：`bp_macro_series.cn_10y_yield` 原只有 2021-01-04 起（平安 BOND10_TREND 只给近几年）。
+  用中债官网「中债国债收益率曲线」10 年列（akshare `bond_china_yield`）回补 **2006-03-01 → 2020-12-31 共 3,715 行**，
+  口径与平安完全一致（2021 年重叠日 3.178 / 3.1176 / 2.7754 逐位相同）；现范围 **2006-03-01 → 2026-12-04（5,193 行）**，
+  幂等 upsert 不覆盖既有值。一次性脚本：`scripts/backfill_cn_10y.py`（不进 cron）。
+- **脏数据**：`bp_index_valuation_series` 残留 **376 行 `1970-01-01`**（中证官网整数日期被当 ns 时间戳的历史 bug 产物），
+  已删除；000300 等指数的序列现统一为 2021-11-19 起，无 1970 行。
