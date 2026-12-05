@@ -666,6 +666,15 @@ class Orchestrator:
                     for trade_date in backlog_dates:
                         if limit is not None and len(outcomes) >= limit:
                             break
+                        # 覆盖率分母与波次一致：用 dataset 自己的「上一交易日活跃子集」
+                        # （hk 长期停牌/退市代码不能拉低分母，否则 backlog 永远对账不过）。
+                        expected = len(codes)
+                        expected_fn = getattr(runner, "expected_count", None)
+                        if callable(expected_fn):
+                            try:
+                                expected = int(expected_fn(conn, trade_date, adjust) or expected)
+                            except TypeError:
+                                expected = int(expected_fn(conn, trade_date) or expected)
                         # 先按库内覆盖对账：历史缺口可能已被回退/因子路径补齐，
                         # 无需再发慢请求，直接清 backlog（避免每小时重复空跑）。
                         try:
