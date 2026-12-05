@@ -51,3 +51,14 @@
 2. **汇率无人更新**：旧链退役后 `fx_sina` 没有 owner，HKDCNY/USDCNY 落后 1-2 天，导致 HSTECH/标普500 清洗无法推进。已把 `fx_sina` 全部汇率标的并入 `scripts/legacy_assets_refresh.py`（抓取+清洗），并增加 **06:30（周二至周六）** 与 **06:40** portfolio-clean，覆盖美股收盘后的数据到达。
 3. **12-05 开盘前估值未来行**已确认未再发生（09:00 cron 写入 0 行 12-05），`max_trade_date` 保护生效。
 4. 12-04 全站数据：a股/港股/ETF/基金/指数估值/MVI/CFFEX 均 12-04；指数行情同日 423/481（88%）；组合 16/21 到 12-04，其余 5 个在 14:40 已排队重算（159399/HSTECH/标普500/US ETF 均已补齐 12-04）。
+
+## 2026-12-05 补充：首页/估值/看板 React #418 根因与修复
+
+- **现象**：生产构建下 `/`、`/valuation`、`/valuation/000016`、`/dashboard` 控制台各出现 1 条 `Minified React error #418`（Hydration failed），`/cffex` 干净。
+- **定位过程**：dev server（无 umami）复现不出 → 生产构建才有；逐项开关 umami 脚本验证：仅保留 `script.js` 即复现，全部关闭即消失。
+  umami tracker 的 `<script defer>` 在 React hydration 之前执行并修改 DOM，导致首屏 hydration 对不上。
+- **修复**：新增 `web/components/Analytics.tsx`，在 `useEffect`（hydration 完成后）按顺序注入 `script.js` → `recorder.js`；layout 移除两段内联 `<script defer>`。
+  同时把 layout 的 `<Suspense>` 收窄为只包 `<Navbar />`（`usePathname` 需要边界），children/footer 回到 PPR 壳内。
+- **验收**：`/`、`/valuation`、`/valuation/000016`、`/dashboard` 控制台 **0 error / 0 warning**；`/dashboard?mode=basket` 无登录误报、h1=一篮子资产；
+  `/valuation/000016` 成分/Top10、PB、收益率分布、跟踪基金均在；`/valuation` 显示 2026-12-04 与 MVI/Valuation Band。
+- 提交：`d5a1651`（session 200）、`17b7dac`（Navbar-only Suspense）、`8717291`（umami hydration 后注入）。
