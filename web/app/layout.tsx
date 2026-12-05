@@ -8,6 +8,7 @@ import { AuthProvider } from "@/lib/auth";
 import { Navbar } from "@/components/Navbar";
 import { BackToTop } from "@/components/BackToTop";
 import { Toaster } from "@/components/ui/sonner";
+import { Analytics } from "@/components/Analytics";
 
 // Geist 西文栈(Next.js 官网同款): 中文自动回落 PingFang SC / Microsoft YaHei(见 globals.css --font-sans)
 const geistSans = Geist({ subsets: ["latin"], variable: "--font-geist-sans", display: "swap" });
@@ -24,8 +25,8 @@ const SITE_DESC =
 // 回放**不是** script.js 的一个属性 —— 必须单独注入 recorder.js, 否则 umami 后台
 // 的 Replays 永远为空(实测 v3.3.1: script.js 内 'recorder'/'rrweb' 零命中)。
 // recorder.js 通过 window.umami.getSession() 拿会话缓存, 依赖 script.js 先执行;
-// 两个都用原生 <script defer>, 外部脚本按文档顺序执行, 故顺序天然正确。
-// (勿改用 next/script: commit 1de8072 曾因此产生 hydration 问题而回退到原生 defer。)
+// 由 <Analytics> 客户端组件在 hydration 完成后按顺序注入（原生 script defer 会在
+// hydration 前执行并改 DOM, 生产实测触发 React #418；勿改回 layout 内联 <script>）。
 const UMAMI_WEBSITE_ID = process.env.BP_UMAMI_WEBSITE_ID || "";
 const UMAMI_SRC = process.env.BP_UMAMI_SRC || "https://umami.morean.cn/script.js";
 const UMAMI_RECORDER_SRC =
@@ -101,14 +102,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="zh-CN" className={`${geistSans.variable} ${geistMono.variable}`} suppressHydrationWarning>
       <body className="min-h-screen flex flex-col bg-background text-foreground font-sans antialiased selection:bg-cyan-100 dark:selection:bg-zinc-800">
         {ENABLE_UMAMI && (
-          <script key="umami" defer src={UMAMI_SRC} data-website-id={UMAMI_WEBSITE_ID} />
-        )}
-        {ENABLE_UMAMI_REPLAY && (
-          <script
-            key="umami-recorder"
-            defer
-            src={UMAMI_RECORDER_SRC}
-            data-website-id={UMAMI_WEBSITE_ID}
+          <Analytics
+            websiteId={UMAMI_WEBSITE_ID}
+            src={UMAMI_SRC}
+            recorderSrc={ENABLE_UMAMI_REPLAY ? UMAMI_RECORDER_SRC : undefined}
           />
         )}
         <script
