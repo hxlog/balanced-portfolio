@@ -157,3 +157,16 @@ def test_write_bars_index_table() -> None:
     assert "INSERT INTO bp_index_quote_daily" in sql
     assert "ON CONFLICT (symbol, source, adjust, trade_date)" in sql
     assert payload[0]["source"] == "cn_index_em" and payload[0]["key"] == "000300"
+
+def test_write_bars_normalizes_ohlc_with_close_outside_high_low() -> None:
+    conn = FakeConn()
+    bar = Bar(
+        symbol="00700", trade_date=D1, open=56.0, high=56.0, low=56.0,
+        close=56.6, volume=1, amount=None, pct_change=None,
+        source="sina_hk_kline", adjust="bfq",
+    )
+    assert write_bars(conn, REGISTRY["hk_stock"], [bar]) == 1
+    payload = conn.executed[0][1][0]
+    assert payload["close"] == pytest.approx(56.6)
+    assert payload["high"] >= payload["close"]
+    assert payload["low"] <= payload["close"]

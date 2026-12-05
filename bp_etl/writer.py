@@ -140,22 +140,27 @@ def write_bars(conn, dataset: DatasetSpec, bars: Sequence[Bar]) -> int:
     rows = fill_pct_change(conn, dataset, bars)
     if not rows:
         return 0
-    payload = [
-        {
-            "key": bar.symbol,
-            "trade_date": bar.trade_date,
-            "source": bar.source,
-            "adjust": bar.adjust,
-            "open": bar.open,
-            "high": bar.high,
-            "low": bar.low,
-            "close": bar.close,
-            "volume": bar.volume,
-            "amount": bar.amount,
-            "pct_change": bar.pct_change,
-        }
-        for bar in rows
-    ]
+    payload = []
+    for bar in rows:
+        # OHLC 归一化：部分免费源（新浪港股等）会出现 close 略高于 high / 低于 low，
+        # 直接落库会让质量门/审计长期报 high_lt_close（2026-12-05 实测 8 万行）。
+        # 用 max/min 把 high/low 夹到包含 open/close 的范围，close 不变（回测只读 close）。
+        ohlc = [v for v in (bar.open, bar.high, bar.low, bar.close) if v is not None]
+        payload.append(
+            {
+                "key": bar.symbol,
+                "trade_date": bar.trade_date,
+                "source": bar.source,
+                "adjust": bar.adjust,
+                "open": bar.open,
+                "high": max(ohlc) if ohlc else bar.high,
+                "low": min(ohlc) if ohlc else bar.low,
+                "close": bar.close,
+                "volume": bar.volume,
+                "amount": bar.amount,
+                "pct_change": bar.pct_change,
+            }
+        )
     with conn.cursor() as cur:
         cur.executemany(sql, payload)
     return len(payload)

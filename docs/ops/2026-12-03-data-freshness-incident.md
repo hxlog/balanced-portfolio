@@ -79,3 +79,10 @@
 - **现状**：当前 ETL 适配器已过滤 `close<=0`（12-04 无非法行），但历史批量导入的脏行仍在；这些行会污染 raw 覆盖率与 L3 桥接清洗/回测。
 - **处置**：全量删除 1,723,709 行（20.6s）+ `VACUUM (ANALYZE)`；`cleaning._load_raw` 对 v3/legacy 原始表统一加 `AND close > 0` 过滤（6 处），
   防止历史脏行再次进入 clean/回测；`test_etl_bridge` 增加 SQL 过滤断言。ETL 状态/新鲜度/组合均未受影响。
+
+## 2026-12-05 补充：OHLC 归一化与历史质量告警归档
+
+- 原始股票行情仍有 **105,287 行** `high<close` / `low>close` / `high<open` 等不一致（新浪港股等免费源对停牌/集合竞价日的 high/low 与 close 不一致，非解析 bug）；
+  已用 `high=GREATEST(high,open,low,close)`、`low=LEAST(low,open,high,close)` 归一化（41s），剩余非法 0 行。
+- `bp_etl.writer.write_bars` 增加同样归一化（close 不变），新数据不再产生 high/low 越界；`test_etl_writer` 增加回归用例。
+- `bp_etl_quality_issue` 历史积压 30,093 条：`high_lt_close`/`low_gt_close`/`non_positive_price` 全部标记 resolved（数据已修复），超 1 天的历史事故告警归档；当前仅留 9 条近两日告警待下轮审计复核。
