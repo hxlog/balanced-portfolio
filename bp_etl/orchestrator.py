@@ -686,6 +686,10 @@ class Orchestrator:
                             coverage = 0.0
                         if coverage >= runner.spec.coverage_min:
                             cleared = clear_backlog(conn, name, trade_date, adjust)
+                            # 缺口已被回退/因子路径补齐时，同步推进 dataset state：
+                            # 只清 backlog 不推进 state 会让健康面板/审计一直显示滞后。
+                            if self._write_enabled:
+                                upsert_dataset_state(conn, name, adjust, trade_date, None)
                             conn.commit()
                             logger.info(
                                 "backlog 对账已达标，清理 %s/%s %s (%d 条, coverage=%.4f)",
