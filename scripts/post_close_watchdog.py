@@ -174,6 +174,24 @@ def collect(conn, now: datetime) -> tuple[list[dict], list[str]]:
                 item_note = None
         else:
             item_note = item.get("note")
+        # v3 四类（A 股/港股/ETF/基金）的 as_of 可能已当日，但覆盖率不足时仍是
+        # 「假新鲜」：2026-12-08 港股 bfq 腾讯源域名被 WAF，as_of=当日但覆盖仅 66%，
+        # 旧逻辑不告警。这里按 registry.coverage_min 判覆盖（同 ETL 门控口径）。
+        if ok and key in ("a_stock", "hk_stock", "etf", "fund_nav"):
+            try:
+                from bp_etl.registry import REGISTRY  # noqa: PLC0415
+
+                min_ratio = float(REGISTRY[key].coverage_min)
+            except Exception:  # noqa: BLE001 - registry 异常时不新增失败
+                min_ratio = 0.0
+            cov_ratio = None
+            if isinstance(coverage, dict):
+                cov_ratio = coverage.get("ratio")
+            if cov_ratio is None:
+                cov_ratio = same_day_ratio
+            if min_ratio and cov_ratio is not None and float(cov_ratio) < min_ratio:
+                ok = False
+                item_note = f"覆盖率 {float(cov_ratio):.1%} < {min_ratio:.0%}"
         deadline_passed = now.time() >= slo["deadline"]
         breach = deadline_passed and not ok
         if breach:
