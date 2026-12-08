@@ -491,15 +491,22 @@ _TX_PAGE_SIZE = 800
 
 
 def _tx_market_prefix(symbol: str) -> str:
-    """腾讯 fqkline 需 sh/sz 市场前缀; 纯代码按交易所自动补。"""
-    s = symbol.strip().lower()
-    if s.startswith(("sh", "sz")):
-        return s
-    if s.startswith(("5", "6", "9")):  # 510xxx/56xxxx/58xxxx/9xxxxx 上交所 ETF/基金
-        return f"sh{s}"
-    if s.startswith(("1", "0", "3")):  # 159xxx/16xxxx/18xxxx 深交所; 000300/399xxx 指数
-        return f"sz{s}" if s.startswith(("1", "3")) else f"sh{s}"
-    return f"sh{s}"  # 兜底沪市
+    """腾讯 fqkline 需 sh/sz 市场前缀; 纯代码按交易所自动补。
+
+    港股指数代码（如 hkHSTECH）保留原大小写：腾讯该接口对代码大小写敏感，
+    统一 lower() 会得到 hkhstech 并返回空数据。
+    """
+    raw = symbol.strip()
+    low = raw.lower()
+    if low.startswith("hk"):
+        return "hk" + raw[2:]
+    if low.startswith(("sh", "sz")):
+        return low
+    if low.startswith(("5", "6", "9")):  # 510xxx/56xxxx/58xxxx/9xxxxx 上交所 ETF/基金
+        return f"sh{low}"
+    if low.startswith(("1", "0", "3")):  # 159xxx/16xxxx/18xxxx 深交所; 000300/399xxx 指数
+        return f"sz{low}" if low.startswith(("1", "3")) else f"sh{low}"
+    return f"sh{low}"  # 兜底沪市
 
 
 def _fetch_tx_kline(
@@ -575,6 +582,18 @@ def _fetch_etf_tx(symbol: str, start: date, end: date, extra: dict) -> pd.DataFr
 def _fetch_index_tx(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
     """腾讯指数日 K(指数不分复权, 恒为不复权口径)。"""
     return _fetch_tx_kline(symbol, start, end, "")
+
+
+def _fetch_hk_index_web(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
+    """港股指数（HSTECH/HSI 等）腾讯日 K 降级源。
+
+    国内免费源里东财港股指数被反爬、新浪港股指数常 T+1 甚至停更；腾讯
+    web.ifzq 的 hkHSTECH 实测当日可用（2026-12-08 修复 HSTECH 事故）。
+    """
+    code = {"HSTECH": "hkHSTECH", "HSI": "hkHSI", "HSCEI": "hkHSCEI"}.get(
+        symbol.strip().upper(), f"hk{symbol.strip()}"
+    )
+    return _fetch_tx_kline(code, start, end, "")
 
 
 # ---------------------------------------------------------------------
@@ -871,6 +890,9 @@ SOURCES: dict[str, SourceAdapter] = {
     "index_tx": SourceAdapter(
         "index_tx", "tencent_fqkline", True, True, False, _fetch_index_tx
     ),
+    "hk_index_web": SourceAdapter(
+        "hk_index_web", "tencent_fqkline", True, True, False, _fetch_hk_index_web
+    ),
     "crypto_yfinance": SourceAdapter(
         "crypto_yfinance", "yfinance.download", True, True, False, _fetch_crypto_yfinance
     ),
@@ -923,7 +945,7 @@ def get_adapter(source: str) -> SourceAdapter:
 AGGREGATE_CHAINS: dict[str, list[str]] = {
     "cn_index_em": ["cn_index_sina", "cn_index_tx", "index_tx"],
     "cn_index_em_px": ["cn_index_tx", "index_tx"],
-    "hk_index_em": ["hk_index_sina"],
+    "hk_index_em": ["hk_index_sina", "hk_index_web"],
     "global_index_em": ["global_index_sina", "us_sina"],
     "etf_em": ["etf_tx"],
     "crypto_yfinance": ["btc_cme_sina"],

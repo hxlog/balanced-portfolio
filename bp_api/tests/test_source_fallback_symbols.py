@@ -71,3 +71,9 @@ def test_btc_still_uses_btc_cme_fallback(monkeypatch):
         "crypto_yfinance", "BTC-USD", dt.date(2026, 12, 1), dt.date(2026, 12, 2)
     )
     assert calls == ["BTC-USD"], calls
+
+def test_hk_index_tx_prefix_preserves_case() -> None:
+    from bp_ingest.sources import _tx_market_prefix
+
+    assert _tx_market_prefix("hkHSTECH") == "hkHSTECH"
+    assert _tx_market_prefix("06936") == "sh06936"  # 数字港股走 ETL，不在此路径
