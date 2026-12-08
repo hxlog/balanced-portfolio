@@ -525,8 +525,12 @@ def _fetch_tx_kline(
 
     frames: list[pd.DataFrame] = []
     page_end = end
+    # 短窗口（增量）用与窗口匹配的小 count：腾讯 count=800 + 起点落在周末时，
+    # 实测会漏掉最后一根日线（2026-12-08 159399 丢当日，导致 clean 卡 12-07）。
+    window_days = (end - start).days
+    page_size = _TX_PAGE_SIZE if window_days > 120 else max(60, window_days + 10)
     for _ in range(40):  # 防御上限(40×800=32000 日, 远超任何品种历史)
-        param = f"{code},day,{start:%Y-%m-%d},{page_end:%Y-%m-%d},{_TX_PAGE_SIZE},{fq}"
+        param = f"{code},day,{start:%Y-%m-%d},{page_end:%Y-%m-%d},{page_size},{fq}"
         try:
             r = _requests.get(url, params={"param": param}, timeout=20)
             data = r.json()
@@ -544,7 +548,7 @@ def _fetch_tx_kline(
             break
         df = pd.DataFrame(arr, columns=_TX_KLINE_COLS)
         frames.append(df)
-        if len(arr) < _TX_PAGE_SIZE:
+        if len(arr) < page_size:
             break  # 已到 start 边界
         # 下一页: 以本页最早日期再往前翻(去重靠 _finalize 排序去重)
         page_end = date.fromisoformat(str(df["date"].iloc[0])) - timedelta(days=1)
@@ -555,6 +559,10 @@ def _fetch_tx_kline(
         return pd.DataFrame(columns=STANDARD_COLUMNS)
     raw = pd.concat(frames, ignore_index=True)
     raw = raw.drop_duplicates(subset=["date"], keep="last")
+    # A股/港股/ETF/指数无周末交易：腾讯偶发返回周末幽灵行（如 2026-11-30 周日），
+    # 写入会污染日历/清洗，这里统一丢弃。
+    weekdays = pd.to_datetime(raw["date"], errors="coerce").dt.weekday
+    raw = raw[weekdays < 5]
     return _finalize(_rename(raw, {"date": "trade_date"}), start, end)
 
 
