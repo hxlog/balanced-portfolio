@@ -136,13 +136,15 @@ def test_fetch_kline_hk_hfq_uses_hkfqkline() -> None:
     assert bars[0].symbol == "00700" and bars[0].close == pytest.approx(344.0)
 
 
-def test_fetch_kline_falls_back_to_proxy_host_on_waf() -> None:
+def test_fetch_kline_prefers_web_host_then_falls_back_on_waf() -> None:
     payload = {"data": {"sh600036": {"hfqday": [["2026-11-23", "1", "2", "3", "1", "10"]]}}}
     channel = FakeChannel([
         FakeResponse(content=b"<html>501 WAF</html>", headers={"content-type": "text/html"}),
         FakeResponse(payload=payload),
     ])
     bars = fetch_kline(channel, "600036", "hfq", date(2026, 11, 18), date(2026, 11, 23))
+    # 主源必须是 web.ifzq（ifzq/proxy 自 2026-12-05 起被 WAF 501）
+    assert "web.ifzq.gtimg.cn" in channel.calls[0]
     assert len(channel.calls) == 2
-    assert "proxy.finance.qq.com" in channel.calls[1]
+    assert "ifzq.gtimg.cn" in channel.calls[1]
     assert bars[0].adjust == "hfq"

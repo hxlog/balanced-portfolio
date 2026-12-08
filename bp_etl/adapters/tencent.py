@@ -1,8 +1,9 @@
 """腾讯行情适配器：qt 批量快照（bfq）+ fqkline/hkfqkline（hfq/bfq）。
 
-端点与回退（2026-11-22 生产实测）：
-- 主：`ifzq.gtimg.cn/appstock/app/fqkline/get`（A 股/ETF）、`hkfqkline/get`（港股复权）
-- 备：`proxy.finance.qq.com/ifzqgtimg/appstock/app/...`（ifzq 被 WAF 时）
+端点与回退（2026-12-08 生产实测）：
+- 主：`web.ifzq.gtimg.cn/appstock/app`（fqkline / hkfqkline 均可用）
+- 备：`ifzq.gtimg.cn`、`proxy.finance.qq.com/ifzqgtimg`（2026-12-05 起前两者被 WAF 501，
+  只有 web 域名可用；缺 web 主源会让港股 bfq/复权与 A 股 hfq 大面积抓空）
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from .base import Bar, SourceParseError, ensure_adjust, is_waf_html, json_body
 
 QT_URL = "https://qt.gtimg.cn/q="
 KLINE_HOSTS = (
+    "https://web.ifzq.gtimg.cn/appstock/app",
     "https://ifzq.gtimg.cn/appstock/app",
     "https://proxy.finance.qq.com/ifzqgtimg/appstock/app",
 )
