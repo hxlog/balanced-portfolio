@@ -86,3 +86,28 @@
   已用 `high=GREATEST(high,open,low,close)`、`low=LEAST(low,open,high,close)` 归一化（41s），剩余非法 0 行。
 - `bp_etl.writer.write_bars` 增加同样归一化（close 不变），新数据不再产生 high/low 越界；`test_etl_writer` 增加回归用例。
 - `bp_etl_quality_issue` 历史积压 30,093 条：`high_lt_close`/`low_gt_close`/`non_positive_price` 全部标记 resolved（数据已修复），超 1 天的历史事故告警归档；复核后仅留 4 条重复性 warn（return_jump/pe_cross_source），无 error。
+## 2026-12-08 港股/LOF 行情缺失事故（腾讯域名 WAF 回归）
+
+### 现象
+- 用户反馈 06936（顺丰控股）、06939（美佳音控股）、02714（牧原股份）12-08 日行情缺失。
+- 实测：`hk_stock` as_of=12-08 但覆盖率仅 **65.57%**（1,695/2,585），1,116 条 backlog；bfq 状态卡 12-07。
+- 12-08 只有 `tencent_hk_kline` 1,695 个港股有 bfq 行（sina_hk_kline 0 行），hfq 1,976 行；A股/ETF 正常。
+
+### 根因
+- 12-05 起腾讯 `ifzq.gtimg.cn` 与 `proxy.finance.qq.com` 均被 WAF 返回 501；
+  12-05 只修了 `bp_ingest/sources.py` 的 legacy 链路，**漏了 `bp_etl/adapters/tencent.py`**（主源仍是 ifzq + proxy）。
+- ETL 的港股 bfq 主源新浪当日无数据，降级腾讯又因 WAF 大面积返回空 → 覆盖率 66%；
+  13 只 LOF（16xxxx/501092）同样因腾讯不可用而缺失。
+
+### 修复
+- `KLINE_HOSTS` 主源改为 `https://web.ifzq.gtimg.cn/appstock/app`（fqkline/hkfqkline 均实测可用），保留 ifzq/proxy 兜底；
+  适配器测试改为主源 web + WAF 降级断言（9 passed）。
+- 手动重跑港股 bfq 12-08：**fetched 991 / written 991 / coverage 1.0**，状态 12-08，backlog 0；
+  用户反馈的 3 只均已落库（02714 39.56、06936 29.50、06939 0.72，bfq/hfq 双口径）。
+- `post_close_watchdog.py` 增加 v3 四类（A股/港股/ETF/基金）覆盖率门控（按 registry.coverage_min）；
+  此前 as_of=当日但覆盖 66% 不告警。新增 `test_watchdog_coverage.py` 回归。
+- 审计（12-08 20:16）：37 项中仅 `fund_nav` 落后 1 日（场外净值 20:00 后发布，SLO 21:10），无其它 error。
+
+### 遗留
+- 13 只 LOF 与 603778/03319/03383 待腾讯 WAF 恢复后再补（12-08 不排除停牌）；已记录。
+- 腾讯 WAF 对同一出口 IP 短时高频会再次 501，ETL 需保留多源降级与频控；后续可评估把 LOF 主源切到新浪/东财。
