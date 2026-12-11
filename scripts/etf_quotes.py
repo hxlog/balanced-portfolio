@@ -175,9 +175,11 @@ def em_series(code: str, adjust: str, start: date, end: date) -> list[tuple]:
     out: list[tuple] = []
     for _, row in df.iterrows():
         try:
-            trade_date = row["日期"]
-            if hasattr(trade_date, "date"):
-                trade_date = trade_date.date()
+            raw_date = row["日期"]
+            if hasattr(raw_date, "date"):
+                trade_date = raw_date.date()
+            else:
+                trade_date = date.fromisoformat(str(raw_date)[:10])
             if trade_date < start or trade_date > end:
                 continue
             out.append(
