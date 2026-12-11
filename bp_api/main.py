@@ -161,6 +161,7 @@ from . import assets_unified
 from . import data_health
 from . import market_extra
 from . import market_last
+from . import market_risk
 from . import freshness
 
 app = FastAPI(title="Balanced Portfolio API", version="1.0.0", lifespan=lifespan)
@@ -173,6 +174,7 @@ assets_unified.register_routes(app)
 _public_api.register_routes(app)
 market_last.register_routes(app)
 market_extra.register_routes(app)
+market_risk.register_routes(app)
 data_health.register_routes(app)
 _stocks.register_routes(app)
 basket.register_routes(app)
