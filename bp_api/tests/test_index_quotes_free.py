@@ -71,6 +71,37 @@ def test_parse_sina_and_csindex_and_em() -> None:
     assert em[0]["amount"] == pytest.approx(614337436130.30)
 
 
+def test_fetch_tencent_hk_falls_back_to_ifzq(monkeypatch) -> None:
+    calls: list[str] = []
+
+    def fake_get_json(url, params, *, timeout=20.0):
+        calls.append(url)
+        if url == iqf.TENCENT_HK_KLINE_URL:
+            raise iqf.SourceError("waf_501")
+        return {
+            "data": {
+                "hkHSI": {
+                    "day": [["2026-11-27", "22800.0", "22902.4", "23000.0", "22700.0", "100"]]
+                }
+            }
+        }
+
+    monkeypatch.setattr(iqf, "_http_get_json", fake_get_json)
+    bars = iqf.fetch_tencent_hk("HSI", "HK", date(2026, 11, 1), date(2026, 11, 27))
+    assert len(bars) == 1
+    assert bars[0]["close"] == pytest.approx(22902.4)
+    assert calls == [iqf.TENCENT_HK_KLINE_URL, iqf.TENCENT_KLINE_URL]
+
+
+def test_fetch_tencent_hk_both_endpoints_fail(monkeypatch) -> None:
+    def fake_get_json(url, params, *, timeout=20.0):
+        raise iqf.SourceError("blocked")
+
+    monkeypatch.setattr(iqf, "_http_get_json", fake_get_json)
+    with pytest.raises(iqf.SourceError):
+        iqf.fetch_tencent_hk("HSI", "HK", date(2026, 11, 1), date(2026, 11, 27))
+
+
 def test_market_prefixes_and_em_secids() -> None:
     assert iqf.market_prefixes("000300", "SH") == ["sh000300"]
     assert iqf.market_prefixes("399006", "SZ") == ["sz399006"]

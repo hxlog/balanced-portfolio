@@ -510,10 +510,23 @@ def fetch_tencent_a(symbol: str, market: str, start: date, end: date) -> list[di
 
 
 def fetch_tencent_hk(symbol: str, market: str, start: date, end: date) -> list[dict[str, Any]]:
-    """腾讯 hkfqkline（港股指数：hkHSI/hkHSTECH 等）。"""
+    """腾讯港股指数日 K：hkfqkline 为主，失败/空时回退 ifzq fqkline。
+
+    2026-12-08 复盘：HSTECH 曾因东财反爬 + 新浪停更当日无数据；hkfqkline 在某些
+    时段会被 WAF 501，而 ifzq 的 fqkline 对 hkHSI/hkHSTECH 同样可用（服务器实测），
+    故做双端点回退，避免 HSI 等指数整日缺失。
+    """
     code = hk_tencent_code(symbol)
     param = f"{code},day,{start.isoformat()},{end.isoformat()},640,qfq"
-    payload = _http_get_json(TENCENT_HK_KLINE_URL, {"param": param})
+    try:
+        payload = _http_get_json(TENCENT_HK_KLINE_URL, {"param": param})
+        bars = parse_tencent_hk_kline(payload, code)
+        if bars:
+            return bars
+    except SourceError:
+        pass
+    fallback_param = f"{code},day,{start.isoformat()},{end.isoformat()},640,"
+    payload = _http_get_json(TENCENT_KLINE_URL, {"param": fallback_param})
     return parse_tencent_hk_kline(payload, code)
 
 
@@ -763,6 +776,7 @@ def run(
     now: Optional[datetime] = None,
     sleep_seconds: float = 0.15,
     postprocess: bool = True,
+    record_freshness: bool = True,
 ) -> dict[str, Any]:
     """执行一轮指数行情免费源采集，返回覆盖统计。
 
@@ -919,11 +933,13 @@ def run(
             "missing_total": len(missing),
             "generated_at": wall.isoformat(),
         }
-        # 仅全量运行写全局 freshness/覆盖率 meta：--symbols/--limit 的补数运行
+        # 仅全量运行写全局 freshness/覆盖率 meta：--symbols/--limit/子市场的补数运行
         # 只覆盖部分标的，若直接写会把 index_quotes 覆盖率篡改成 1/1 误导徽标。
+        # 健康表收尾仍对子市场运行生效（upsert 按 symbol，不会覆盖其他标的）。
         full_universe_run = not symbols and not limit
-        if not dry_run and universe and full_universe_run:
-            _record_freshness(target, payload)
+        if not dry_run and universe:
+            if full_universe_run and record_freshness:
+                _record_freshness(target, payload)
             if postprocess:
                 payload["postprocess"] = _postprocess(
                     conn, target, universe, last_dates, outcomes
@@ -1079,6 +1095,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="跳过收尾（行情健康表 upsert + 增量 clean）",
     )
+    parser.add_argument(
+        "--no-freshness",
+        action="store_true",
+        help="局部补数时跳过全局 freshness 写入（健康表仍更新）",
+    )
     parser.add_argument("--json", action="store_true", help="以 JSON 输出统计")
     parser.add_argument("--log-level", default="INFO")
     return parser
@@ -1125,6 +1146,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dry_run=args.dry_run,
         limit=args.limit or None,
         postprocess=not args.no_postprocess,
+        record_freshness=not args.no_freshness,
     )
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, default=str, indent=1))
