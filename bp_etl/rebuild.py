@@ -93,11 +93,25 @@ def _f(value: Any) -> float | None:
 
 
 def delete_other_sources(
-    conn: Any, spec: DatasetSpec, adjust: str, anchor_source: str, *, symbols: Sequence[str] | None = None
+    conn: Any,
+    spec: DatasetSpec,
+    adjust: str,
+    anchor_source: str,
+    *,
+    symbols: Sequence[str] | None = None,
+    keep_special: bool = False,
 ) -> int:
-    """删除某口径下非锚定源的行（防跨源绝对基准跳变）。"""
+    """删除某口径下非锚定源的行（防跨源绝对基准跳变）。
+
+    keep_special=True 时保留 source 含 ":" 的增量源（如 ETF hfq 的
+    sina_etf_kline:factor）。这些行通常只覆盖锚定源末尾之后的日期，删除会让
+    hfq 序列回退到锚定源最后一日，2026-12-12 曾因此造成全市场 ETF hfq 停更。
+    """
     sql = f"DELETE FROM {spec.table} WHERE adjust = %s AND source <> %s"
     params: list = [adjust, anchor_source]
+    if keep_special:
+        sql += " AND source NOT LIKE '%:%'"
+    sql += "" if symbols else ""
     if symbols:
         sql += f" AND {spec.key_column} = ANY(%s)"
         params.append(list(symbols))
@@ -196,11 +210,13 @@ def _max_date(conn: Any, spec: DatasetSpec, symbol: str, adjust: str) -> date | 
     return row[0] if row and row[0] else None
 
 
-def consolidate_sources(conn: Any, spec: DatasetSpec, adjust: str, anchor_source: str) -> RebuildReport:
-    """收敛口径到锚定源（删除其它源历史行）。"""
+def consolidate_sources(
+    conn: Any, spec: DatasetSpec, adjust: str, anchor_source: str, *, keep_special: bool = False
+) -> RebuildReport:
+    """收敛口径到锚定源（删除其它源历史行；keep_special 保留增量源）。"""
     report = RebuildReport(dataset=spec.name, adjust=adjust)
     started = time.perf_counter()
-    deleted = delete_other_sources(conn, spec, adjust, anchor_source)
+    deleted = delete_other_sources(conn, spec, adjust, anchor_source, keep_special=keep_special)
     conn.commit()
     report.deleted_legacy = deleted
     report.elapsed_s = time.perf_counter() - started
@@ -265,7 +281,9 @@ def rebuild(
             reports.append(fill_recent_gaps(conn, channels, HK_STOCK, "hfq", target=_today(), days=30))
     if dataset in ("etf", "all"):
         with conn_factory() as conn:
-            reports.append(consolidate_sources(conn, ETF, "hfq", "tencent_etf_kline"))
+            reports.append(
+                consolidate_sources(conn, ETF, "hfq", "tencent_etf_kline", keep_special=True)
+            )
             reports.append(fill_recent_gaps(conn, channels, ETF, "hfq", target=_today(), days=30))
     return [report.to_dict() for report in reports]
 

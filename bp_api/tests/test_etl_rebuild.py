@@ -127,6 +127,15 @@ def test_rebuild_a_stock_hfq(monkeypatch: pytest.MonkeyPatch) -> None:
     assert conn.commits == 1
 
 
+def test_delete_other_sources_keep_special_preserves_factor_rows() -> None:
+    conn = FakeConn()
+    delete_other_sources(
+        conn, REGISTRY["etf"], "hfq", "tencent_etf_kline", keep_special=True
+    )
+    sql = conn.queries[-1][0]
+    assert "source NOT LIKE '%:%'" in sql
+
+
 def test_consolidate_sources() -> None:
     conn = FakeConn()
     report = consolidate_sources(conn, REGISTRY["hk_stock"], "hfq", "tencent_hk_kline")
