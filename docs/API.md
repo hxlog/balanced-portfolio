@@ -37,6 +37,11 @@ X-API-Key: bp_live_0123456789abcdef0123456789abcdef
 | `GET /index/percentile` | `percentile` |
 | `GET /index/detail` | `valuation` |
 | `GET /market/bond-yield` | `valuation` |
+| `GET /market/last` | `quotes` |
+| `GET /market/history` | `quotes` |
+| `GET /market/fx` | `quotes` |
+| `GET /fund/nav` | `quotes` |
+| `GET /market/risk` | `quotes` |
 
 - 缺失 / 非法 / 过期 / 已撤销 Token → **401**
 - Token 合法但缺少端点所需 scope → **403**（响应 `error.required_scope` 给出所需 scope）
@@ -286,6 +291,37 @@ curl -H "Authorization: Bearer $BP_TOKEN" \
 | `format` | 否 | `json` | `json` / `csv` |
 
 返回行字段：`code, name, date, nav, acc_nav, source`。
+
+### 4.10 `GET /market/risk`
+
+资产风险指标（只读，请求时从日线计算；面向 Excel / BI）。`quotes` scope。
+
+| 参数 | 必填 | 默认 | 说明 |
+|---|---|---|---|
+| `codes` | 是 | — | 逗号分隔，最多 50 个；支持 `601318` / `02020.HK` / `510300` |
+| `window` | 否 | 252 | 收益窗口，60~504；默认 252 |
+| `format` | 否 | `json` | `json` / `csv` |
+
+口径：
+
+- **波动率** `vol_1y`：最近 `window` 个日收益的 `std(ddof=1) × sqrt(252) × 100`（百分数）；
+- **Beta** `beta`：A 股/ETF 对沪深300（`000300`）、港股对恒生指数（`HSI`）；
+  `cov(asset, bench, ddof=1) / var(bench, ddof=1)`，按共同交易日对齐后取最后 `window` 个收益；
+- **本币口径**：A 股/ETF 用 CNY、港股用 HKD，不做汇率折算；
+- **价格口径**：hfq 后复权为主；hfq 落后 bfq >5 个交易日时该只降级 bfq（`basis=bfq_fallback`）；
+  ETF hfq 允许拼接 ETL 维护的 `sina_etf_kline:factor` 增量行；跨源拼接先通过重叠日价格校验；
+- **样本**：`vol_n/beta_n` 为实际收益数；`<252` 标 `short_sample`，`<60` 返回 null + `insufficient_data`。
+
+返回行字段：`code, code_raw, market, currency, kind, name, vol_1y, vol_n, beta, beta_n,
+benchmark, benchmark_name, as_of, benchmark_as_of, basis, status, short_sample, needs_attention`。
+
+`status`：`ok / short_sample / stale_series / insufficient_data / no_data`。
+`needs_attention` 在短样本、资产序列陈旧或基准滞后时为 `true`（Excel 橙色高亮依据）。
+`meta` 含 `window`、`annualization`、`currency=native`、`benchmarks`（各基准的 as_of/source）、
+`invalid/unknown/unsupported`、`method`、`price_basis`。
+
+> 说明：恒生指数为价格指数（库内无 HSI 全收益源），Beta 对价格指数；ETF 的 `:factor` 行
+> 由 ETL 维护，已用 510300 验证连续。详细口径见 `docs/market-risk.md`。
 
 ---
 

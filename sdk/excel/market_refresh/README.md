@@ -14,8 +14,10 @@
 | `持仓` 表 | `现价` 改为 XLOOKUP；新增 `行情日期` 列；H~L 公式加 IFERROR | 数据缺失时留空而不是 `#VALUE!`；`现价` 有陈旧高亮 |
 | `Accounts!Forex` | `Currency Pair` 恢复为 4 个文本货币对；`Price`/`日期` 改为 XLOOKUP | 支持 USD/SGD、USD/HKD、USD/CNY、HKD/CNY |
 | 可见表 `BP_行情` | 查询 `bp_bond_yield`（10Y 国债）+ `bp_index_valuation`（宽基 PE/PB/股息率/ERP/5 年分位） | 二期中金所风格数据面板 |
+| 隐藏表 `BP_Risk` | 查询 `bp_risk_metrics` 输出 | 列：`code_raw, code, vol_1y, beta, benchmark, benchmark_name, vol_n, beta_n, as_of, basis, status, short_sample, needs_attention` |
+| `持仓` Q/R | Q=近一年年化波动率、R=Beta（对应基准） | XLOOKUP `BP_Risk`；252 日、本币、hfq 为主/必要时 bfq；样本不足/陈旧橙色高亮 |
 
-刷新行为：两个/三个 QueryTable 均设置 **打开文件时刷新**、**后台刷新关闭**、数据随工作簿保存。
+刷新行为：五个 QueryTable 均设置 **打开文件时刷新**、**后台刷新关闭**、数据随工作簿保存。
 失败（断网、token 失效、接口 5xx）时 Excel 保留上一次结果，不会清空；`行情日期` 列
 可直观看出是否陈旧（`现价` 会被条件格式标橙）。
 
@@ -34,7 +36,12 @@ python sdk/excel/market_refresh/apply_market_queries.py "$env:USERPROFILE\OneDri
 
 # 3) 注入 B 期（10Y 国债 + 宽基估值/分位）
 python sdk/excel/market_refresh/apply_valuation_sheet.py "$env:USERPROFILE\OneDrive\Investment.xlsx" --attach
+
+# 4) 注入 Q/R 风险列（近一年年化波动率 + 市场匹配 Beta）
+python sdk/excel/market_refresh/apply_risk_columns.py "$env:USERPROFILE\OneDrive\Investment.xlsx" --attach
 ```
+
+只加 Q/R 时可直接运行第 4 步；脚本幂等，会重建 `BP_Risk` 查询并覆盖 Q/R 公式/格式/条件格式。
 
 `--attach` 表示复用**已经打开**的 Excel 实例（工作簿正开着时使用）；不加则用独立隐藏实例打开、改完关闭。
 `--token=...` 可替代环境变量；`--base-url=` 可指向自建域名。
@@ -48,6 +55,9 @@ python sdk/excel/market_refresh/apply_valuation_sheet.py "$env:USERPROFILE\OneDr
   （详见 `docs/data/asset-pool-etl.md`）。Excel 打开时若当日尚未落库，会显示上一交易日的收盘价与日期。
 - 汇率：`/api/v1/market/fx`，人民币腿来自 `fx_sina`，交叉汇率按同一交易日 `A/CNY ÷ B/CNY` 计算。
 - 指数估值/分位：`/api/v1/index/valuation`、`/api/v1/index/percentile`（5 年窗口，0~100%）。
+- Q/R 风险列：`/api/v1/market/risk`（252 日、本币、A股/ETF→沪深300、港股→恒生；
+  hfq 为主，hfq 落后 bfq >5 个交易日时降级；ETF hfq 拼接 `:factor` 增量）。
+  `needs_attention` 为 true 时橙色（短样本/陈旧/基准滞后）；详细口径见 `docs/market-risk.md`。
 
 ## 4. 常见问题
 
@@ -69,7 +79,8 @@ python sdk/excel/market_refresh/apply_valuation_sheet.py "$env:USERPROFILE\OneDr
 
 ## 6. 相关文件
 
-- 接口契约：`docs/API.md`（`market/last`、`market/history`、`market/fx`、`fund/nav`）
+- 接口契约：`docs/API.md`（`market/last`、`market/history`、`market/fx`、`fund/nav`、`market/risk`）
 - ETL 与口径：`docs/data/asset-pool-etl.md`、`docs/data-sources.md`
 - 后端实现：`bp_api/market_last.py`、`bp_api/market_extra.py`、`bp_api/quote_store.py`
-- 注入脚本：本目录 `apply_market_queries.py`、`apply_valuation_sheet.py`
+- 注入脚本：本目录 `apply_market_queries.py`、`apply_valuation_sheet.py`、`apply_risk_columns.py`
+- 风险口径：`docs/market-risk.md`
