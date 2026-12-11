@@ -45,7 +45,15 @@ Excel 以此做橙色高亮。
 | 160125（南方香港LOF） | hfq 停在 2019、bfq 到 11-20 → `bfq_fallback` + `stale_series` |
 | HSI | 2026-12-12 修复：cron 增加 `hk_index_tx`，回补 275 行到 12-11；health=ok |
 
-## 5. 测试
+## 5. 2026-12-12 数据事故与修复（ETF hfq）
+
+- 误运行 `bp_etl rebuild --dataset etf --mode delta` 时，`consolidate_sources` 删除了
+  非锚定源 `sina_etf_kline:factor`（1,265 只），导致全市场 ETF hfq 回退到 11-20。
+- 已用腾讯 ETF hfq 回填恢复 1,392/1,392（1,069,418 行，96s）；并将 rebuild 改为
+  `keep_special=True`，保留 `source LIKE '%:factor%'` 的增量行，避免复发。
+- 教训：ETF hfq 的“基数 + factor 增量”是一个整体；任何源收敛都必须保留增量源。
+
+## 6. 测试
 
 - `bp_api/tests/test_quant_risk.py`：波动率/Beta 公式、对齐、序列选择、ETF factor、重叠校验。
 - `bp_api/tests/test_market_risk.py`：端点契约、市场映射、bfq 降级、短样本、CSV、错误码。
