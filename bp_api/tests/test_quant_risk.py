@@ -103,6 +103,24 @@ def test_select_series_index_does_not_splice_on_mismatch():
     assert result.sources == ("em",)
 
 
+def test_select_series_index_splices_with_historical_mismatch_but_tail_match():
+    history = _rows("em", 20)
+    base_date = date(2025, 1, 1)
+    tx = [
+        ("tx", base_date + timedelta(days=i), 500.0 + i)
+        for i in range(12, 15)
+    ] + [
+        ("tx", base_date + timedelta(days=i), 100.0 + 0.2 * i)
+        for i in range(15, 20)
+    ] + [
+        ("tx", base_date + timedelta(days=20 + i), 104.0 + 0.2 * i)
+        for i in range(3)
+    ]
+    result = risk.select_series(history + tx, risk.KIND_INDEX, "bfq")
+    assert result.sources == ("em", "tx")
+    assert len(result.series) == 23
+
+
 def test_compute_asset_risk_full_and_short_window():
     asset = _series(300)
     bench = _series(300, start=50.0)

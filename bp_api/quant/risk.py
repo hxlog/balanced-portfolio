@@ -79,13 +79,20 @@ def _series_of(frame: pd.DataFrame, source: str) -> pd.Series:
     return series.sort_index().astype(float)
 
 
-def _overlap_ok(primary: pd.Series, extra: pd.Series, tol: float = OVERLAP_TOL) -> bool:
-    """重叠日价格是否一致（至少 1 个共同交易日，相对差 <= tol）。"""
+def _overlap_ok(
+    primary: pd.Series, extra: pd.Series, tol: float = OVERLAP_TOL, tail: int = 5
+) -> bool:
+    """最近若干重叠日价格是否一致（相对差 <= tol）。
+
+    跨源历史修订（如 HSI 东财 vs 腾讯个别日期差 0.14%）不应阻止「补最新几天」；
+    拼接只依赖交界处连续性，故只校验最近的 tail 个共同交易日。
+    """
     if primary.empty or extra.empty:
         return False
     common = primary.index.intersection(extra.index)
     if len(common) == 0:
         return False
+    common = sorted(common)[-max(1, tail):]
     left = primary.loc[common].astype(float).to_numpy()
     right = extra.loc[common].astype(float).to_numpy()
     scale = np.maximum(np.abs(left), 1e-9)
