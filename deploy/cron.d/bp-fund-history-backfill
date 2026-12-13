@@ -1,0 +1,2 @@
+# 每月 1 日 02:00 全量基金净值历史对账（pingzhongdata，覆盖 bp_fund_master 全部基金，约 2-3h）
+0 2 1 * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-fund-history-backfill.lock nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/backfill_fund_nav.py --all-funds --force --workers 6 >> /var/log/bp-fund-history-backfill.log 2>&1
