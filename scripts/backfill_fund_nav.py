@@ -92,6 +92,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--fund", type=str, default=None)
+    parser.add_argument("--all-funds", action="store_true", help="覆盖 bp_fund_master 全部基金（默认只跑 tracker）")
     parser.add_argument("--workers", type=int, default=8)
     args = parser.parse_args()
     setup_logging()
@@ -99,6 +100,9 @@ def main() -> int:
     with connect(cfg.db) as conn, conn.cursor() as cur:
         if args.fund:
             codes = [args.fund]
+        elif args.all_funds:
+            cur.execute("SELECT DISTINCT fund_code FROM bp_fund_master ORDER BY 1")
+            codes = [row[0] for row in cur.fetchall()]
         else:
             cur.execute("SELECT DISTINCT fund_code FROM bp_index_tracker_fund ORDER BY 1")
             codes = [row[0] for row in cur.fetchall()]
