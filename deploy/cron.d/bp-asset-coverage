@@ -1,0 +1,4 @@
+# 刷新资产覆盖快照 bp_asset_coverage（/api/assets/unified 的 last_date 唯一来源）
+# 16:40 覆盖 stock/ETF/指数收盘后；21:40 覆盖 fund_nav 20:00 发布后
+40 16 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-asset-coverage.lock timeout 600 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/refresh_asset_coverage.py >> /var/log/bp-asset-coverage.log 2>&1
+40 21 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-asset-coverage.lock timeout 600 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/refresh_asset_coverage.py >> /var/log/bp-asset-coverage.log 2>&1

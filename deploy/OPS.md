@@ -424,6 +424,8 @@ cd /opt/balanced-portfolio && set -a && . ./.env && set +a
 - **灰度**：`BP_ETL_MODE=shadow` → 手工 run 核对 → `on`；
 - **旧 cron 下线/回滚**：`bash scripts/etl_legacy_cron_toggle.sh dry-run|disable|restore`
   （自动备份 root crontab 与 `/etc/cron.d` 行情文件到 `/opt/backup`）；
+- **资产覆盖快照**：`/etc/cron.d/bp-asset-coverage`（工作日 16:40 / 21:40 刷新 `bp_asset_coverage`；
+  它是 `/api/assets/unified` 的 `last_date` 唯一来源，bp_etl 接管后必须保留）；
 - **管理页**：`/admin/market-data`（仅超级管理员）：数据集就绪/覆盖率/backlog/源健康/质量问题；
 - **重建**：夜窗 `.venv/bin/python -m bp_etl rebuild --dataset all`（A 股 hfq 单锚重建 + 港股/ETF 补缺）。
 
