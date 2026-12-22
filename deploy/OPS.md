@@ -428,6 +428,9 @@ cd /opt/balanced-portfolio && set -a && . ./.env && set +a
   它是 `/api/assets/unified` 的 `last_date` 唯一来源，bp_etl 接管后必须保留）；
 - **基金净值历史对账**：`/etc/cron.d/bp-fund-history-backfill`（每月 1 日 02:00，
   `backfill_fund_nav.py --all-funds --force`，约 2-3h；日常增量由 bp_etl fund_nav 20:00 负责）；
+- **标普红利低波50（SPCLLHCP）指数行情**：`/etc/cron.d/bp-sp-index-quotes`（每日 09:05/21:45
+  `sync_sp_index_quotes.py`：ypingcn 官方周频收盘锚点 + Yahoo ^SPCLLHCP 最新点位 + 515450 ETF 日收益重建日线，
+  写 `bp_index_quote_daily` source=`etf515450_anchored` 后刷新 valuation_latest 与页面缓存）；
 - **管理页**：`/admin/market-data`（仅超级管理员）：数据集就绪/覆盖率/backlog/源健康/质量问题；
 - **重建**：夜窗 `.venv/bin/python -m bp_etl rebuild --dataset all`（A 股 hfq 单锚重建 + 港股/ETF 补缺）。
 
