@@ -1,0 +1,2 @@
+# Yahoo 全球主要指数日线增量（DJI/SPX/NDX/N225/FCHI/GDAXI/IBOVESPA/NBI；美股收盘约 05:00 CST）
+15 6,21 * * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-yahoo-index-quotes.lock timeout 240 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/sync_yahoo_index_quotes.py >> /var/log/bp-yahoo-index-quotes.log 2>&1
