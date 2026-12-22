@@ -81,28 +81,34 @@ def proxies():
 def fetch_chart(symbol: str):
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(symbol)}?range=5y&interval=1d"
     last = None
+    limited = 0
     for p in proxies():
         px = {"http": p, "https": p} if p else None
-        for _ in range(2):
-            try:
-                r = requests.get(url, headers=UA, proxies=px, timeout=25)
-                if r.status_code != 200:
-                    last = f"http {r.status_code}"
+        try:
+            r = requests.get(url, headers=UA, proxies=px, timeout=12)
+            if r.status_code == 429:
+                last = "http 429 (rate limited)"
+                limited += 1
+                if limited >= 2:
+                    break
+                continue
+            if r.status_code != 200:
+                last = f"http {r.status_code}"
+                continue
+            res = r.json()["chart"]["result"][0]
+            ts = res.get("timestamp") or []
+            q = res["indicators"]["quote"][0]
+            rows = []
+            for i, t in enumerate(ts):
+                c = q["close"][i]
+                if c is None:
                     continue
-                res = r.json()["chart"]["result"][0]
-                ts = res.get("timestamp") or []
-                q = res["indicators"]["quote"][0]
-                rows = []
-                for i, t in enumerate(ts):
-                    c = q["close"][i]
-                    if c is None:
-                        continue
-                    d = datetime.fromtimestamp(int(t), tz=CN).date()
-                    rows.append((d, float(c), q["open"][i], q["high"][i], q["low"][i], q.get("volume", [None] * len(ts))[i]))
-                if rows:
-                    return rows
-            except Exception as exc:  # noqa: BLE001
-                last = str(exc)[:120]
+                d = datetime.fromtimestamp(int(t), tz=CN).date()
+                rows.append((d, float(c), q["open"][i], q["high"][i], q["low"][i], q.get("volume", [None] * len(ts))[i]))
+            if rows:
+                return rows
+        except Exception as exc:  # noqa: BLE001
+            last = str(exc)[:120]
     raise RuntimeError(f"yahoo {symbol} failed: {last}")
 
 
@@ -118,6 +124,9 @@ def main() -> int:
                 rows = fetch_chart(ysym)
             except Exception as exc:  # noqa: BLE001
                 print(f"warn: {code} skipped: {exc}", file=sys.stderr)
+                if "http 429" in str(exc):
+                    print("warn: Yahoo rate limited, abort remaining symbols this run", file=sys.stderr)
+                    break
                 continue
             prev = None
             payload = []
