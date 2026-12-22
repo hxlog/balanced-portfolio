@@ -47,6 +47,8 @@ MAP = {
     "DJSOEP": ("^DJSOEP", "道琼斯美国石油开发与生产指数"),
     "DWRTF": ("^DWRTF", "道琼斯美国精选REIT指数"),
     "S5INFT": ("^SP500-45", "标普500信息技术指数"),
+    "HSBIO": ("HSHKBIO.HK", "恒生生物科技指数"),
+    "SPTR500N": ("^SP500NTR", "标普500净总回报"),
 }
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
       "Accept": "application/json"}
