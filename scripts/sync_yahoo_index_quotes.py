@@ -49,6 +49,12 @@ MAP = {
     "S5INFT": ("^SP500-45", "标普500信息技术指数"),
     "HSBIO": ("HSHKBIO.HK", "恒生生物科技指数"),
     "SPTR500N": ("^SP500NTR", "标普500净总回报"),
+    "704843L": ("^704843-CNY-STRD", "MSCI中国A股国际(人民币)"),
+    "707717L": ("^707717-CNY-STRD", "MSCI中国A股国际质量指数"),
+    "716567L": ("^716567-CNY-STRD", "MSCI中国A股国际通(人民币)"),
+    "718711L": ("^718711-CNY-STRD", "MSCI中国A股人民币指数"),
+    "746059": ("^746059-CNY-STRD", "MSCI中国A50互联互通"),
+    "750108": ("^750108-USD-STRD", "MSCI美国50指数"),
 }
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
       "Accept": "application/json"}
