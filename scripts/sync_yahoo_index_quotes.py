@@ -108,7 +108,11 @@ def main() -> int:
     total = 0
     try:
         for code, (ysym, name) in MAP.items():
-            rows = fetch_chart(ysym)
+            try:
+                rows = fetch_chart(ysym)
+            except Exception as exc:  # noqa: BLE001
+                print(f"warn: {code} skipped: {exc}", file=sys.stderr)
+                continue
             prev = None
             payload = []
             for d, close, op, hi, lo, vol in rows:
