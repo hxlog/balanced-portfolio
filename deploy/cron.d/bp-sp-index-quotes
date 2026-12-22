@@ -1,0 +1,3 @@
+# SPCLLHCP 指数行情同步（官方周频锚点+515450ETF日收益+Yahoo最新点位），并刷新估值快照/页面缓存
+# 每日 09:05 / 21:45（Yahoo 最新点位 + ypingcn 周频锚点更新后）
+5 9,21 * * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-sp-index-quotes.lock timeout 180 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/sync_sp_index_quotes.py >> /var/log/bp-sp-index-quotes.log 2>&1

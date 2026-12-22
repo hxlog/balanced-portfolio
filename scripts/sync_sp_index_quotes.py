@@ -221,6 +221,13 @@ def main() -> int:
         from bp_api.repositories_valuation import refresh_valuation_latest
         n = refresh_valuation_latest(conn, index_codes=[args.code])
         conn.commit()
+        token = env.get("BP_INTERNAL_REVALIDATE_TOKEN")
+        if token:
+            try:
+                requests.post("http://127.0.0.1:3000/api/revalidate/valuation",
+                              headers={"X-Internal-Token": token}, timeout=15)
+            except Exception as exc:  # noqa: BLE001
+                print(f"warn: revalidate failed: {exc}", file=sys.stderr)
         print(f"upserted {len(rows)} rows {series[0][0]}..{series[-1][0]} last={series[-1][1]} source={SOURCE}; refreshed valuation_latest={n}")
     finally:
         conn.close()
