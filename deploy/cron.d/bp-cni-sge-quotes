@@ -1,0 +1,2 @@
+# 国证指数(CN5075/CN5082) + 上金所 Au99.99(SGEAU9999) 日线增量
+10 9,17,23 * * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-cni-sge-quotes.lock timeout 180 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/sync_cni_sge_quotes.py >> /var/log/bp-cni-sge-quotes.log 2>&1
