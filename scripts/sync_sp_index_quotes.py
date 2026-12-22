@@ -201,6 +201,14 @@ def main() -> int:
             rows.append((d, args.code, SOURCE, "bfq", None, None, None, close, None, None, None, pct,
                          "index", NAME))
         with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO bp_data_source (code, description, akshare_func, asset_class, has_volume,"
+                " supports_date_range, symbol_hint, is_enabled, vendor, logical_source, is_backup, is_addable)"
+                " VALUES (%s, %s, 'custom_sync', 'index', false, true, %s, true, %s, 'sp_index', false, false)"
+                " ON CONFLICT (code) DO NOTHING",
+                (SOURCE, "标普红利低波50指数: 官方周频锚点+515450ETF日收益重建+Yahoo最新点位", args.code,
+                 "S&P DJI/ypingcn/Yahoo/南方ETF"),
+            )
             cur.execute("DELETE FROM bp_index_quote_daily WHERE symbol=%s AND source=%s", (args.code, SOURCE))
             cur.executemany(
                 "INSERT INTO bp_index_quote_daily"
