@@ -1,0 +1,2 @@
+# 估值指数覆盖巡检：每日 09:05 / 21:35 输出覆盖缺口（只读）
+5 9,21 * * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && timeout 60 .venv/bin/python scripts/index_coverage_watch.py >> /var/log/bp-index-coverage-watch.log 2>&1
