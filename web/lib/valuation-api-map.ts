@@ -1,8 +1,6 @@
 /** 后端 /api/valuation/* 响应 -> 前端类型映射（唯一入口，字段口径在这里收口）。 */
 import type {
-  MviInfo,
   BroadProxyCard,
-  HistoryPoint,
   IndexCategory,
   IndexQuoteRow,
   MarketBoard,
@@ -53,9 +51,12 @@ export function mapIndexRow(raw: Record<string, unknown>): IndexQuoteRow {
     category: asCategory(raw.index_type),
     publisher: str(raw.publisher),
     market: str(raw.market),
-    has_etf: Boolean(raw.has_etf),
+    has_etf: Boolean(raw.has_etf) || (num(raw.fund_count) ?? 0) > 0,
     has_valuation: Boolean(raw.has_valuation),
     trade_date: String(raw.trade_date ?? ""),
+    price_trade_date: str(raw.price_trade_date),
+    pe_percentile_3y: num(raw.pe_percentile_3y),
+    pb_percentile_3y: num(raw.pb_percentile_3y),
     close: num(raw.close_price),
     change_pct: num(raw.change_pct),
     // 后端当前只提供当日涨跌；若后续补充 7 日字段则优先使用，不改契约。
@@ -125,9 +126,10 @@ export function mapValuationHistory(
       const row = item as Record<string, unknown>;
       const value = num(row.value);
       const trade_date = String(row.trade_date ?? "");
-      return value == null || !trade_date ? null : { trade_date, value };
+      const close = num(row.close);
+      return value == null || !trade_date ? null : { trade_date, value, close: close != null && close > 0 ? close : null };
     })
-    .filter((item): item is HistoryPoint => item !== null);
+    .filter((item) => item !== null);
   const stats: PercentileStats | null = statsRaw
     ? {
         metric,
@@ -160,33 +162,5 @@ export function mapMarketCard(raw: Record<string, unknown>): MarketValuationCard
     as_of: String(raw.trade_date ?? raw.as_of ?? ""),
     sample_size: num(raw.sample_size) ?? 0,
     history_days: num(raw.history_days) ?? 0,
-  };
-}
-
-/** 映射 overview.meta.mvi。 */
-export function mapMvi(raw: unknown): MviInfo | null {
-  if (!raw || typeof raw !== "object") return null;
-  const record = raw as Record<string, unknown>;
-  const latestRaw = record.latest as Record<string, unknown> | null | undefined;
-  if (!latestRaw) return null;
-  return {
-    latest: {
-      as_of: String(latestRaw.as_of ?? ""),
-      mvi: Number(latestRaw.mvi ?? 0),
-      cheap_score: num(latestRaw.cheap_score),
-      risk_score: num(latestRaw.risk_score),
-      zone: String(latestRaw.zone ?? ""),
-      factors: (latestRaw.factors as Record<string, number>) ?? null,
-      weights: (latestRaw.weights as Record<string, number>) ?? null,
-      contributions: (latestRaw.contributions as Record<string, number>) ?? null,
-      risk_factors: (latestRaw.risk_factors as Record<string, number | null>) ?? null,
-    },
-    history: Array.isArray(record.history)
-      ? (record.history as Record<string, unknown>[]).map((item) => ({
-          as_of: String(item.as_of ?? ""),
-          mvi: num(item.mvi),
-          risk: num(item.risk),
-        }))
-      : [],
   };
 }

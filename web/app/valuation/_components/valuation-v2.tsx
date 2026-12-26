@@ -25,8 +25,6 @@ import {
   medianOf,
   positiveLogRange,
   sampleLogLine,
-  weeklyLast,
-  zoneOfMvi,
 } from "@/lib/valuation-chart-model";
 import type { IndexQuoteRow, MviInfo, PercentileWindow, ValuationMetric } from "@/lib/valuation-types";
 import { InfoTip } from "./valuation-ui";
@@ -601,15 +599,18 @@ export function ScoreGauge({
 }
 
 const RISK_PALETTE = ["#16a34a", "#65a30d", "#eab308", "#f97316", "#dc2626"];
-const CHEAP_PALETTE = [...RISK_PALETTE].reverse();
 
 function zoneToneClass(zone: string): string {
-  if (zone.includes("低估")) return "border-success/30 bg-success/10 text-success";
-  if (zone.includes("高估")) return "border-destructive/30 bg-destructive/10 text-destructive";
+  if (zone.includes("机会") || zone.includes("低估") || zone.includes("便宜")) {
+    return "border-success/30 bg-success/10 text-success";
+  }
+  if (zone.includes("风险") || zone.includes("高估") || zone.includes("谨慎")) {
+    return "border-destructive/30 bg-destructive/10 text-destructive";
+  }
   return "border-border bg-muted text-muted-foreground";
 }
 
-/** 市场估值指数面板（双仪表盘 + 因子贡献 + 近 5 年周频走势 + 打开双轴图）。 */
+/** 市场估值指数：日频、经样本外检验后才展示；0 便宜 / 100 昂贵，MVI 越高代表未来一年机会越强。 */
 export function MviPanel({ mvi }: { mvi: MviInfo | null }) {
   const { resolvedTheme } = useTheme();
   const theme = getChartTheme(resolvedTheme === "dark");
@@ -617,31 +618,30 @@ export function MviPanel({ mvi }: { mvi: MviInfo | null }) {
 
   const latest = mvi?.latest ?? null;
   if (!latest) {
-    return <EmptyChart text="MVI 数据准备中（每日 23:50 更新）" />;
+    return <EmptyChart text="日频 MVI 尚未通过样本外检验，暂不发布" />;
   }
 
   const trendPoints = mvi?.history ?? [];
-  const weekly = weeklyLast(trendPoints);
   const trendOption = buildMviTrendOption(trendPoints, theme);
-  const zone = latest.zone || zoneOfMvi(latest.mvi);
-  const cheapScore = latest.cheap_score ?? Math.max(0, Math.min(100, 100 - latest.mvi));
+  const zone = latest.regime || "—";
+  const valuationScore = latest.valuation_score;
   const riskScore = latest.risk_score;
-  const factors = latest.factors ?? {};
-  const weights = latest.weights ?? {};
-  const factorLabels = Object.keys(factors);
+  const validation = mvi?.validation;
 
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
-          <div className="text-[10px] text-muted-foreground">当前 MVI</div>
+          <div className="text-[10px] text-muted-foreground">MVI · 越高代表未来一年机会越强</div>
           <div className="mt-0.5 flex items-baseline gap-2">
             <span className="text-2xl font-semibold tracking-tight tabular-nums">{latest.mvi.toFixed(2)}</span>
             <span className={cn("rounded-full border px-2 py-0.5 text-[11px] font-medium", zoneToneClass(zone))}>
               {zone}
             </span>
           </div>
-          <div className="mt-0.5 text-[10px] tabular-nums text-muted-foreground">数据截至 {latest.as_of}</div>
+          <div className="mt-0.5 text-[10px] tabular-nums text-muted-foreground">
+            {latest.as_of} · {latest.method_version}
+          </div>
         </div>
         <Button
           variant="outline"
@@ -659,23 +659,24 @@ export function MviPanel({ mvi }: { mvi: MviInfo | null }) {
           <div className="flex items-center justify-center gap-1 text-xs font-medium">
             估值分
             <InfoTip label="估值分">
-              <p className="font-medium">估值分（越高越便宜）</p>
+              <p className="font-medium">估值分（0 便宜，100 昂贵）</p>
               <p className="mt-1">
-                100 − MVI。由 PE/PB（反向）、股息率、风险溢价、ROE 五个因子的 104 周滚动分位加权：
+                对宽基指数的 PE、PB、股息率、风险溢价等因子做日频、仅用历史信息的标准化，再按冻结权重合成。
               </p>
-              <p className="mt-1 tabular-nums">
-                PE 16.86% · PB 19.27% · 股息率 28.53% · 风险溢价 23.47% · ROE 11.88%
-              </p>
-              <p className="mt-1">5 大宽基等权合成；v1 固定权重（in-sample），仅作研究参考。</p>
+              <p className="mt-1">数值越低越便宜；分位与权重在样本外检验中冻结，不用未来数据回填。</p>
             </InfoTip>
           </div>
-          <ScoreGauge
-            score={cheapScore}
-            title={<span className="sr-only">估值分 {Math.round(cheapScore)}</span>}
-            leftLabel="贵"
-            rightLabel="便宜"
-            palette={CHEAP_PALETTE}
-          />
+          {valuationScore == null ? (
+            <div className="py-8 text-center text-sm text-muted-foreground">—</div>
+          ) : (
+            <ScoreGauge
+              score={valuationScore}
+              title={<span className="sr-only">估值分 {Math.round(valuationScore)}</span>}
+              leftLabel="便宜"
+              rightLabel="昂贵"
+              palette={RISK_PALETTE}
+            />
+          )}
         </div>
         <div className="space-y-1">
           <div className="flex items-center justify-center gap-1 text-xs font-medium">
@@ -683,56 +684,52 @@ export function MviPanel({ mvi }: { mvi: MviInfo | null }) {
             <InfoTip label="风险分">
               <p className="font-medium">风险分（越高越危险）</p>
               <p className="mt-1">
-                60 日年化波动率分位 × 55% + 近 1 年最大回撤分位 × 45%（沪深300，1260 日滚动分位）。
+                由宽基指数的已实现波动率、VaR 与回撤等尾部风险指标按历史分位合成。
               </p>
-              <p className="mt-1">0 = 安全，100 = 危险；与估值分共振时安全边际更高。</p>
+              <p className="mt-1">0 = 安全，100 = 危险；仅使用当日及之前可得的数据。</p>
             </InfoTip>
           </div>
-          <ScoreGauge
-            score={riskScore ?? 0}
-            title={<span className="sr-only">风险分 {riskScore == null ? "暂无" : Math.round(riskScore)}</span>}
-            leftLabel="安全"
-            rightLabel="危险"
-            palette={RISK_PALETTE}
-          />
+          {riskScore == null ? (
+            <div className="py-8 text-center text-sm text-muted-foreground">—</div>
+          ) : (
+            <ScoreGauge
+              score={riskScore}
+              title={<span className="sr-only">风险分 {Math.round(riskScore)}</span>}
+              leftLabel="安全"
+              rightLabel="危险"
+              palette={RISK_PALETTE}
+            />
+          )}
         </div>
       </div>
 
-      {factorLabels.length > 0 ? (
-        <div className="space-y-1.5">
-          {factorLabels.slice(0, 5).map((label) => {
-            const value = factors[label] ?? 0;
-            const weight = (weights[label] ?? 0) * 100;
-            return (
-              <div key={label}>
-                <div className="flex items-center justify-between text-[10px]">
-                  <span className="truncate">{label}</span>
-                  <span className="ml-2 shrink-0 tabular-nums text-muted-foreground">
-                    {value.toFixed(1)}% · 权重 {weight.toFixed(1)}%
-                  </span>
-                </div>
-                <div className="mt-0.5 h-1.5 overflow-hidden rounded-full bg-muted">
-                  <div
-                    className="h-full rounded-full bg-primary"
-                    style={{ width: Math.max(2, Math.min(100, value)) + "%" }}
-                  />
-                </div>
-              </div>
-            );
-          })}
+      {validation ? (
+        <div className="grid grid-cols-3 gap-2 rounded-lg border border-border/70 bg-muted/30 px-2.5 py-2 text-center">
+          <div>
+            <div className="text-[10px] text-muted-foreground">252 日 Rank IC</div>
+            <div className="text-sm font-medium tabular-nums">{validation.rank_ic.toFixed(3)}</div>
+          </div>
+          <div>
+            <div className="text-[10px] text-muted-foreground">ICIR</div>
+            <div className="text-sm font-medium tabular-nums">{validation.icir.toFixed(4)}</div>
+          </div>
+          <div>
+            <div className="text-[10px] text-muted-foreground">有效样本</div>
+            <div className="text-sm font-medium tabular-nums">{validation.n}</div>
+          </div>
         </div>
       ) : null}
 
       <div>
         <div className="mb-1 flex items-center justify-between text-[10px] text-muted-foreground">
-          <span>近 5 年周频走势</span>
-          <span className="tabular-nums">{weekly.length} 周</span>
+          <span>日频走势</span>
+          <span className="tabular-nums">{trendPoints.length} 点</span>
         </div>
         <EChart option={trendOption} style={{ height: 84, width: "100%" }} />
       </div>
 
       <p className="text-[10px] leading-relaxed text-muted-foreground/80">
-        周频（ISO 周去重、去周末点）· 104 周滚动分位 · v1 固定权重（in-sample）· 每日 23:50 更新。
+        日频估值分与风险分经冻结参数合成；仅在 252 日前瞻收益检验通过后发布，未通过时页面与接口均不展示。
       </p>
 
       <MviOverlayModal open={overlayOpen} onOpenChange={setOverlayOpen} mvi={mvi} />

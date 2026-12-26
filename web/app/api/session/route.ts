@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   apiBase,
   clearSessionToken,
+  internalHeaders,
   readSessionToken,
   setSessionToken,
 } from "@/lib/session-server";
@@ -16,7 +17,7 @@ export async function POST(request: NextRequest) {
   const body = (await request.json()) as LoginBody;
   const res = await fetch(`${apiBase()}/api/auth/login`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: internalHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
@@ -42,7 +43,7 @@ export async function GET() {
     return NextResponse.json({ authenticated: false });
   }
   const res = await fetch(`${apiBase()}/api/auth/me`, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers: internalHeaders({ Authorization: `Bearer ${token}` }),
   });
   const profile = await res.json().catch(() => ({}));
   if (!res.ok) {

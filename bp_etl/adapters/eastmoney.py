@@ -5,11 +5,12 @@
   若传入直连通道立即 `SourceUnavailable`，避免无效打点/加重封禁。
 - 天天基金 rankhandler/lsjz 走 `fund.eastmoney.com`/`api.fund.eastmoney.com`，直连可用。
 - 成交量东财单位为「手」（1 手=100 股），统一换算为「股」；amount 为元。
-- qfq 停用：任何调用收到 qfq 立即 ValueError。
+- 复权行情仅用于对应口径的校验，不跨市场、日期或口径回退。
 """
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import date
 from typing import Any, Sequence
@@ -25,7 +26,7 @@ RANK_URL = "https://fund.eastmoney.com/data/rankhandler.aspx"
 LSJZ_URL = "https://api.fund.eastmoney.com/f10/lsjz"
 
 RANK_PAGE_SIZE = 500
-_FQT = {"bfq": "0", "hfq": "2"}
+_FQT = {"bfq": "0", "qfq": "1", "hfq": "2"}
 
 
 def em_secid(symbol: str, market: str | None = None) -> str:
@@ -41,7 +42,7 @@ def em_secid(symbol: str, market: str | None = None) -> str:
     if not code:
         raise ValueError("空代码")
     head = code[0]
-    if head in ("6", "9", "5"):
+    if head in ("6", "9", "5") and not code.startswith("920"):
         return "1." + code
     return "0." + code
 
@@ -102,7 +103,7 @@ def fetch_kline(
     params = {
         "secid": secid,
         "fields1": "f1,f2,f3,f4,f5,f6",
-        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57,f59",
         "klt": "101",
         "fqt": _FQT[adjust],
         "beg": _date_compact(start),
@@ -110,7 +111,10 @@ def fetch_kline(
     }
     response = channel.get(KLINE_URL, timeout=25, params=params)
     payload = _json(response, source)
-    return parse_kline_payload(payload, symbol, adjust, source=source)
+    return [
+        bar for bar in parse_kline_payload(payload, symbol, adjust, source=source)
+        if start <= bar.trade_date <= end
+    ]
 
 
 def _json(response: Any, source: str) -> dict:
@@ -196,13 +200,32 @@ def parse_lsjz_payload(payload: dict, code: str, *, source: str = SOURCE_LSJZ) -
             acc_nav = float(acc_text) if acc_text else None
         except ValueError:
             acc_nav = None
-        rows.append(NavRow(code, trade_date, nav, acc_nav, source))
+        try:
+            growth = float(item.get("JZZZL"))
+            if not math.isfinite(growth):
+                growth = None
+        except (TypeError, ValueError):
+            growth = None
+        action = str(item.get("FHSP") or "").strip() or None
+        rows.append(NavRow(code, trade_date, nav, acc_nav, source, growth, action))
     return rows
 
 
 def fetch_lsjz(
-    channel: Any, code: str, *, page_size: int = 40, source: str = SOURCE_LSJZ
+    channel: Any, code: str, *, page_size: int = 40, source: str = SOURCE_LSJZ,
+    start: date | None = None, end: date | None = None, page: int = 1,
 ) -> list[NavRow]:
-    params = {"fundCode": code, "pageIndex": "1", "pageSize": str(page_size)}
+    if not re.fullmatch(r"[0-9]{6}", code):
+        raise ValueError("净值请求必须使用已核准的六位份额代码")
+    if start and end and end < start:
+        raise ValueError("净值区间倒置")
+    params = {"fundCode": code, "pageIndex": str(page), "pageSize": str(page_size)}
+    if start:
+        params["startDate"] = start.isoformat()
+    if end:
+        params["endDate"] = end.isoformat()
     response = channel.get(LSJZ_URL, timeout=25, params=params, headers={"Referer": "https://fundf10.eastmoney.com/"})
-    return parse_lsjz_payload(_json(response, source), code, source=source)
+    return [
+        row for row in parse_lsjz_payload(_json(response, source), code, source=source)
+        if (start is None or row.trade_date >= start) and (end is None or row.trade_date <= end)
+    ]

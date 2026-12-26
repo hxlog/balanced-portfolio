@@ -111,7 +111,7 @@ def _airbag_spec(vol: float) -> dict:
         barrier_pct=70.0,
         knockin_parti=1.0,
         call_parti=0.8,
-        reset_call_parti=0.8,
+        reset_call_parti=1.0,
         discrete_obs=False,
     )
 
@@ -199,3 +199,66 @@ def test_barrier_golden_reference_reproduction(vol: float, expected: float):
     """障碍期权：金标算法复现值 vs 系统值 ±1.5%（验证金标理解正确）。"""
     pv = _reference_barrier_mc(vol)
     assert pv == pytest.approx(expected, rel=0.015), pv
+
+
+@pytest.mark.parametrize("vol,expected", [(0.35, 16819.88), (0.25, 22037.66)])
+def test_barrier_golden_via_price_deal_annualized(vol: float, expected: float):
+    """障碍期权（price_deal 端到端）：rebate_mode='annualized' + 双时钟对齐 barrier_option_mc.py。"""
+    ko_dates = [
+        "2018-02-05", "2018-03-05", "2018-04-04", "2018-05-04", "2018-06-04",
+        "2018-07-04", "2018-08-06", "2018-09-04", "2018-10-08", "2018-11-05",
+        "2018-12-04", "2019-01-04",
+    ]
+    spec = _base_spec(
+        product_type="barrier",
+        engine="mc",
+        valuation_date="2018-01-04",
+        start_date="2018-01-04",
+        maturity_date="2019-01-04",
+        r=0.035,
+        q=0.01,
+        vol=vol,
+        strike_pct=100.0,
+        barrier_pct=120.0,
+        rebate_mode="annualized",
+        rebate_rate=0.05,
+        parti=1.0,
+        updown="up",
+        inout="out",
+        callput="call",
+        ko_observation_dates=ko_dates,
+        n_paths=500_000,
+        seed=20210412,
+    )
+    pv = _pv(spec)
+    assert pv == pytest.approx(expected, rel=0.015), pv
+
+
+def test_airbag_reset_call_parti_aligns_across_engines():
+    """气囊 reset_call_parti != knockin_parti 时，Analytic / Quad / MC 口径一致。"""
+    base = _base_spec(
+        product_type="airbag",
+        valuation_date="2018-01-04",
+        start_date="2018-01-04",
+        maturity_date="2019-01-04",
+        r=0.02,
+        q=0.0,
+        vol=0.30,
+        discount_day_count="BUS252",
+        strike_pct=100.0,
+        barrier_pct=70.0,
+        knockin_parti=1.0,
+        call_parti=0.8,
+        reset_call_parti=0.5,
+        n_paths=300_000,
+        seed=20210413,
+    )
+    pv_an = _pv({**base, "engine": "analytic"})
+    pv_qd = _pv({**base, "engine": "quad"})
+    pv_mc = _pv({**base, "engine": "mc", "discrete_obs": True})
+    assert pv_qd == pytest.approx(pv_mc, rel=0.025)
+    # 连续观察解析受 reset_call_parti=0.5 影响（小于 1.0），且与连续障碍修正 MC 一致
+    pv_an_eq = _pv({**base, "engine": "analytic", "reset_call_parti": 1.0})
+    assert pv_an < pv_an_eq
+    assert pv_an < pv_mc  # 连续观察敲入概率高于离散日度，PV 更低
+    assert pv_an == pytest.approx(pv_mc, rel=0.10)

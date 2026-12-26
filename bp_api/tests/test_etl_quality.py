@@ -95,6 +95,39 @@ def test_sanitize_bars_filters_invalid() -> None:
     assert all(issue.severity == "error" for issue in issues)
 
 
+def test_sanitize_bars_rejects_nonfinite_and_inconsistent_open() -> None:
+    import json
+
+    rows, issues = sanitize_bars("a_stock", [
+        _bar("600036", D2, 10, open=12), _bar("600037", D2, float("nan")),
+        _bar("600038", D2, 10, amount=-1), _bar("600039", D2, 10, high=float("inf")),
+    ], today=D2)
+    assert not rows and len(issues) == 4
+    json.dumps([i.detail for i in issues], allow_nan=False)
+
+
+def test_single_day_nav_rejects_mixed_identity_bad_values_and_conflicts() -> None:
+    from bp_etl import quality
+    from bp_etl.adapters.base import NavRow
+
+    rows, issues = quality.sanitize_navs([
+        NavRow("000001", D2, 1.2), NavRow("000002", D2, float("nan")),
+        NavRow("000003", D1, 2), NavRow("000004", D2, 1, -0.1),
+        NavRow("000005", D2, 1), NavRow("000005", D2, 2), NavRow("000006", D2, 1),
+    ], D2, ["000001", "000002", "000003", "000004", "000005"])
+    assert [(r.fund_code, r.nav) for r in rows] == [("000001", 1.2)]
+    assert {issue.symbol for issue in issues} == {"000002", "000003", "000004", "000005", "000006"}
+
+
+def test_cross_source_checks_all_symbols_and_all_common_intervals() -> None:
+    a = [_bar("600036", D1, 100), _bar("600036", D2, 101), _bar("600037", D2, 50)]
+    b = [_bar("600036", D1, 50), _bar("600036", D2, 51), _bar("600037", D2, 50)]
+    assert [i.symbol for i in cross_source_issues("a_stock", "hfq", a, b)] == ["600036"]
+    a = [_bar("600036", d, 100, adjust="bfq") for d in (D1, D2)]
+    b = [_bar("600036", d, 99, adjust="bfq") for d in (D1, D2)]
+    assert [i.trade_date for i in cross_source_issues("a_stock", "bfq", a, b)] == [D1, D2]
+
+
 def test_evaluate_coverage_gate() -> None:
     bars = [_bar(str(600000 + i), D2, 10.0) for i in range(99)]
     report = evaluate("a_stock", D2, "hfq", bars, 100, coverage_min=0.995)

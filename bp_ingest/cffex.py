@@ -1,6 +1,6 @@
 """CFFEX 期货数据落库 / 增量更新。
 
-利用 akshare get_futures_daily(market="CFFEX") 拉取 IF/IH/IC/IM 日行情,
+按月并发下载中金所官方历史 ZIP (cffex.com.cn) 拉取 IF/IH/IC/IM 日行情,
 写入 bp_cffex_contract_daily, 并计算升贴水率写入 bp_cffex_premium_daily。
 
 增量策略 (参照 bp_ingest/ingest.py):
@@ -28,7 +28,6 @@ from decimal import Decimal
 from io import BytesIO, StringIO
 from typing import Optional
 
-import akshare as ak
 import pandas as pd
 import psycopg
 import requests
@@ -62,7 +61,7 @@ DEFAULT_START = date(2017, 1, 1)
 # 增量修正窗口 (自然日)
 REVISION_DAYS = 7
 
-# 中金所按月 ZIP (内含该月全部交易日 CSV); akshare 逐日重复下同一 ZIP, 极慢
+# 中金所按月 ZIP (内含该月全部交易日 CSV); 直连官方包避免逐日重复下载
 CFFEX_MONTH_ZIP_URL = "http://www.cffex.com.cn/sj/historysj/{ym}/zip/{ym}.zip"
 # 全量回填并发月数 (中金所无严格限频, 直接打满)
 CFFEX_FETCH_WORKERS = 16
@@ -272,7 +271,7 @@ def fetch_cffex_futures_daily(
 ) -> pd.DataFrame | None:
     """拉取 CFFEX 股指期货日行情 (OHLCV + settle + open_interest)。
 
-    直接按月下载中金所历史 ZIP 并并发解析, 避免 akshare 逐日重复下载同月 ZIP。
+    直接按月下载中金所历史 ZIP 并并发解析, 零 akshare 依赖。
     不插入限频 sleep。
     """
     if start > end:
@@ -527,7 +526,7 @@ def _compute_premiums(
                     continue
                 if close_val is not None:
                     index_prices.setdefault((variety, td), float(close_val))
-        # 两张表仍缺目标日时，才回退 akshare 补拉（最新期货日）
+        # 两张表仍缺目标日时，才回退直连多源补拉（最新期货日）
         missing = sum(1 for td in trade_dates if (variety, td) not in index_prices)
         if missing > 0:
             _ensure_index_data(conn, variety, index_prices, trade_dates, now=wall)
@@ -643,7 +642,7 @@ def _ensure_index_data(
 ) -> None:
     """拉取缺失的指数历史数据并写入 DB + 更新内存 index_prices。
 
-    允许新浪补拉, 但今日未过收盘确认时刻的行不落库、不写入内存价,
+    走直连多源适配器(腾讯/新浪), 今日未过收盘确认时刻的行不落库、不写入内存价,
     避免盘中最新价污染正式收盘。
     """
     idx_sym = INDEX_SYMBOL_MAP.get(variety)
@@ -653,20 +652,26 @@ def _ensure_index_data(
     wall = now_cst(now)
     today = wall.date()
     try:
-        logger.info("指数 %s 从 akshare 补拉: %s", variety, sina_sym)
-        df = ak.stock_zh_index_daily(symbol=sina_sym)
+        from .sources import fetch_with_fallback  # noqa: PLC0415
+
+        start_dt = min(trade_dates) if trade_dates else (today - timedelta(days=30))
+        end_dt = max(trade_dates) if trade_dates else today
+        logger.info("指数 %s 从直连多源补拉: %s (%s~%s)", variety, idx_sym, start_dt, end_dt)
+        df = fetch_with_fallback("cn_index_tx", idx_sym, start_dt, end_dt, {})
+        if df is None or df.empty:
+            df = fetch_with_fallback("cn_index_sina", idx_sym, start_dt, end_dt, {})
         if df is None or df.empty:
             return
         rows_written = 0
         skipped_unconfirmed = 0
-        for _, row in df.iterrows():
-            td = _to_date(row.get("date") or row.get("trade_date"))
+        for row in df.itertuples(index=False):
+            td = _to_date(getattr(row, "trade_date", None))
             if td is None:
                 continue
             if not is_trade_date_close_confirmed(td, now=wall, today=today):
                 skipped_unconfirmed += 1
                 continue
-            close_val = row.get("close")
+            close_val = getattr(row, "close", None)
             if close_val is None or (isinstance(close_val, float) and pd.isna(close_val)):
                 continue
             with conn.cursor() as cur:
@@ -690,7 +695,7 @@ def _ensure_index_data(
             conn.rollback()
         except Exception:  # noqa: BLE001
             pass
-        logger.warning("指数 %s akshare 补拉失败: %s", variety, exc)
+        logger.warning("指数 %s 直连补拉失败: %s", variety, exc)
 
 
 # ======================================================================

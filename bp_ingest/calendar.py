@@ -1,7 +1,9 @@
 """A股交易日历: 用于判断"期望最新交易日"与是否需要增量更新。
 
-数据源: ak.tool_trade_date_hist_sina() (历史+未来交易日列表)。
-加载一次后缓存于进程内。
+数据源:
+  1. 静态权威节假日清单 ``bp_ingest.holidays_cn`` (覆盖 2019–2027, 含国务院办公厅 2027 年
+     节假日安排 国办发明电〔2026〕10号), 零外部依赖且进程内瞬时加载;
+  2. 深交所官方交易日历接口 ``szse.cn/.../monthList`` 可选在线校对/增量补充未来月份。
 
 收盘确认: 日 K 源在盘中会把「最新价」填进当日 close。沪深现货收盘 15:00,
 本模块在 15:10(CST) 后才把「今天」视为可落库/可展示的正式收盘日。
@@ -15,9 +17,13 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-import akshare as ak
+from .holidays_cn import CN_HOLIDAYS_BY_YEAR, iter_cn_trading_days
 
 logger = logging.getLogger(__name__)
+
+SZSE_CALENDAR_URL = "https://www.szse.cn/api/report/exchange/onepersistenthour/monthList"
+DEFAULT_CALENDAR_START = date(2015, 1, 1)
+DEFAULT_CALENDAR_END = date(2027, 12, 31)
 
 CST = timezone(timedelta(hours=8))
 
@@ -149,31 +155,98 @@ def is_nyse_close_confirmed(
     return n >= nyse_close_deadline(trade_date)
 
 
+def fetch_szse_month_trading_days(year: int, month: int, *, timeout: float = 12.0) -> list[date]:
+    """直连深交所官方交易日历月度接口, 返回该月 A 股交易日列表。"""
+    month_str = f"{year:04d}-{month:02d}"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://www.szse.cn/disclosure/deal/date/index.html",
+        "Accept": "application/json, text/plain, */*",
+    }
+    try:
+        import curl_cffi.requests as _cc  # noqa: PLC0415
+
+        resp = _cc.get(
+            SZSE_CALENDAR_URL,
+            params={"month": month_str},
+            headers=headers,
+            impersonate="chrome120",
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception:  # noqa: BLE001 - 回退 requests
+        import requests  # noqa: PLC0415
+
+        resp = requests.get(
+            SZSE_CALENDAR_URL,
+            params={"month": month_str},
+            headers=headers,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return []
+    days: list[date] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("jybz", "")).strip() != "1":
+            continue
+        raw_d = str(item.get("jyrq") or "").strip()[:10]
+        try:
+            days.append(date.fromisoformat(raw_d))
+        except ValueError:
+            continue
+    return sorted(set(days))
+
+
 class TradingCalendar:
     def __init__(self) -> None:
         self._dates: list[date] = []
         self._date_set: set[date] = set()
 
-    def load(self) -> None:
-        df = ak.tool_trade_date_hist_sina()
-        col = df.columns[0]  # 通常为 'trade_date'
-        dates: list[date] = []
-        for v in df[col].tolist():
-            if isinstance(v, date) and not isinstance(v, datetime):
-                dates.append(v)
-            elif isinstance(v, datetime):
-                dates.append(v.date())
-            else:
-                try:
-                    dates.append(date.fromisoformat(str(v)[:10]))
-                except ValueError:
-                    continue
-        self._dates = sorted(dates)
-        self._date_set = set(self._dates)
-        logger.info("交易日历已加载: %d 个交易日 (%s ~ %s)",
-                    len(self._dates),
-                    self._dates[0] if self._dates else "-",
-                    self._dates[-1] if self._dates else "-")
+    def load(
+        self,
+        *,
+        start: date = DEFAULT_CALENDAR_START,
+        end: date = DEFAULT_CALENDAR_END,
+        fetch_szse_months: bool = False,
+    ) -> None:
+        """加载 A 股交易日历 (2019-2027 权威节假日表 + 可选深交所官方接口校对)。"""
+        dates = iter_cn_trading_days(start, end)
+        date_set = set(dates)
+
+        if fetch_szse_months:
+            # 仅对未在 CN_HOLIDAYS_BY_YEAR 覆盖的未来年份或当前月做深交所官方校对
+            cur_year = date.today().year
+            check_years = sorted({cur_year, cur_year + 1} - set(CN_HOLIDAYS_BY_YEAR))
+            for yr in check_years:
+                for mo in range(1, 13):
+                    try:
+                        szse_days = fetch_szse_month_trading_days(yr, mo)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("SZSE 日历 %04d-%02d 获取失败(回退静态规则): %s", yr, mo, exc)
+                        continue
+                    if szse_days:
+                        # 用深交所官方日替换该月工作日推定
+                        date_set = {d for d in date_set if not (d.year == yr and d.month == mo)}
+                        date_set.update(szse_days)
+
+        self._dates = sorted(date_set)
+        self._date_set = date_set
+        logger.info(
+            "交易日历已加载: %d 个交易日 (%s ~ %s)",
+            len(self._dates),
+            self._dates[0] if self._dates else "-",
+            self._dates[-1] if self._dates else "-",
+        )
 
     def is_trading_day(self, d: date) -> bool:
         return d in self._date_set

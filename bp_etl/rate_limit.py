@@ -40,12 +40,12 @@ class TokenBucket:
                 self._tokens -= tokens
                 return 0.0
             wait = (tokens - self._tokens) / self.rate
-        self._sleep(wait)
-        with self._lock:
+            # 等待期间仍持锁，否则所有等待者会在同一个令牌到达时一起放行。
+            self._sleep(wait)
             self._tokens = 0.0
             self._last = self._clock()
-        self.total_wait += wait
-        return wait
+            self.total_wait += wait
+            return wait
 
 
 class RateLimiterRegistry:

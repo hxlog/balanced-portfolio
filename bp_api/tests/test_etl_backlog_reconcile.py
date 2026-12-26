@@ -216,8 +216,7 @@ def test_run_backlog_default_never_drops_expired_history_dates(monkeypatch: pyte
     monkeypatch.setattr(orch, "run_wave", lambda *a, **kw: called.append(kw))
     orch.run_backlog(now=now)
     assert dropped == [], "默认关闭时不得丢弃任何历史日期（否则留下永久空洞）"
-    assert [kw["trade_date"] for kw in called] == [old_date, old_date], \
-        "超期历史缺口应继续按 backlog 日期跨日重放（bfq/hfq 各一次）"
+    assert [kw["trade_date"] for kw in called] == [old_date] * 3
 
 
 def test_run_backlog_explicit_max_age_drops_with_quality_alert(
@@ -246,9 +245,9 @@ def test_run_backlog_explicit_max_age_drops_with_quality_alert(
     called: list = []
     monkeypatch.setattr(orch, "run_wave", lambda *a, **kw: called.append(kw))
     orch.run_backlog(now=now)
-    assert dropped == [old_date, old_date], "显式开启后超期日期应放弃（bfq/hfq 各一次）"
+    assert dropped == [old_date] * 3
     assert called == []
-    assert len(issues) == 2, "每次丢弃都必须写 quality issue 告警"
+    assert len(issues) == 3, "每次丢弃都必须写 quality issue 告警"
     assert all(issue.kind == "backlog_expired" for issue in issues)
     assert all(issue.severity == "error" for issue in issues)
     assert all(issue.trade_date == old_date for issue in issues)
@@ -278,7 +277,7 @@ def test_run_backlog_zero_max_age_disables_dropping(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(orch, "run_wave", lambda *a, **kw: called.append(kw))
     orch.run_backlog(now=now)
     assert dropped == []
-    assert len(called) == 2
+    assert len(called) == 3
 
 
 def test_db_coverage_filters_current_universe(monkeypatch: pytest.MonkeyPatch) -> None:

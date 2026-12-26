@@ -36,6 +36,8 @@ def split_market(symbol: str) -> tuple[str, str]:
     if len(text) == 5:
         return "hk" + text, "HK"
     head = text[0] if text else ""
+    if text.startswith("920"):
+        return "bj" + text, "A"
     if head in ("6", "9"):
         return "sh" + text, "A"
     if head in ("4", "8"):
@@ -116,7 +118,7 @@ def fetch_qt_batch(
     return bars
 
 
-_KLINE_KEY = {"bfq": "day", "hfq": "hfqday"}
+_KLINE_KEY = {"bfq": "day", "hfq": "hfqday", "qfq": "qfqday"}
 
 
 def parse_kline_rows(
@@ -125,17 +127,11 @@ def parse_kline_rows(
     """解析 fqkline/hkfqkline 的 data[symbol][day|qfqday|hfqday]。"""
     ensure_adjust(adjust)
     data_map = payload.get("data") or {}
-    data = data_map.get(symbol)
-    if not isinstance(data, dict):
-        # 腾讯返回的 data key 是带市场前缀的 qt 代码（sh600036/hk00700）；入库 key 用裸代码
-        for _prefix in ("sh", "sz", "bj", "hk"):
-            candidate = data_map.get(_prefix + symbol)
-            if isinstance(candidate, dict):
-                data = candidate
-                break
+    qt_symbol, market = split_market(symbol)
+    data = data_map.get(qt_symbol, data_map.get(symbol))
     if not isinstance(data, dict):
         return []
-    key = {"bfq": "day", "hfq": "hfqday"}[adjust]
+    key = _KLINE_KEY[adjust]
     rows = data.get(key) or []
     bars: list[Bar] = []
     for row in rows:
@@ -144,7 +140,8 @@ def parse_kline_rows(
             close = float(row[2])
             if close <= 0:
                 continue
-            volume = int(float(row[5])) if len(row) > 5 and row[5] not in (None, "") else None
+            unit = 1 if market == "HK" else 100
+            volume = round(float(row[5]) * unit) if len(row) > 5 and row[5] not in (None, "") else None
             bars.append(
                 Bar(
                     symbol=symbol,
@@ -192,7 +189,10 @@ def fetch_kline(
         try:
             response = channel.get(f"{host}/{path}/get", timeout=15, params=params)
             payload = json_body(response, source=src)
-            return parse_kline_rows(payload, bare_symbol, adjust, source=src)
+            return [
+                bar for bar in parse_kline_rows(payload, bare_symbol, adjust, source=src)
+                if start <= bar.trade_date <= end
+            ]
         except Exception as exc:  # noqa: BLE001 - 主端点 WAF 时换备用端点
             last_error = exc
             if not isinstance(exc, SourceParseError):

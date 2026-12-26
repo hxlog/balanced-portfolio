@@ -262,6 +262,26 @@ def test_market_daily_rejects_more_than_50_codes(client):
     assert resp.json()["error"]["code"] == "too_many_codes"
 
 
+def test_market_daily_accepts_qfq_adjust(client, monkeypatch):
+    calls: list[dict] = []
+
+    def fake_fetch(conn, *, codes, adjust, start, end, limit):
+        calls.append({"codes": codes, "adjust": adjust})
+        return [_market_row()], [], False
+
+    monkeypatch.setattr(public_api, "_fetch_market_daily", fake_fetch)
+
+    resp = client.get(
+        "/api/v1/market/daily",
+        params={"codes": "600036", "adjust": "qfq"},
+        headers=AUTH,
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["meta"]["adjust"] == "qfq"
+    assert calls == [{"codes": ["600036"], "adjust": "qfq"}]
+
+
 def test_market_daily_rejects_unknown_adjust(client):
     resp = client.get(
         "/api/v1/market/daily",

@@ -1,14 +1,15 @@
-"""10Y 国债收益率（无风险利率）免费源采集：chinabond -> akshare -> 新浪。
+"""10Y 国债收益率（无风险利率）免费源采集：chinabond -> eastmoney -> 新浪。
 
 背景
 ----
 10Y 国债在库里（bp_macro_series.series_code='cn_10y_yield'）曾停在 2026-11-20，
-且无 owner 调度。本模块补齐数据源与降级链：
+且无 owner 调度。本模块补齐直连数据源与降级链（零 akshare 依赖）：
 
 1. **中债（chinabond）公开接口**：yield.chinabond.com.cn historyQuery，返回中债
    国债收益率曲线日频 3M~30Y（含 10年 列）；境内直连可用；
-2. **akshare bond_zh_us_rate** 降级：东方财富数据中心中美国债收益率（10年列）；
-3. **新浪 CN10YT** 兜底：bond.finance.cn 中国 10 年期国债日 K。
+2. **东方财富数据中心（eastmoney）**：datacenter-web.eastmoney.com RPTA_WEB_TREASURYYIELD
+   中美国债收益率曲线（EMM00166466 = 中国国债收益率 10 年）；
+3. **新浪 CN10YT** 兜底：bond.finance.sina.com.cn 中国 10 年期国债日 K。
 
 失败时**不写脏数据、不覆盖历史正确值**，写 bp_data_freshness(dataset='risk_free')
 unavailable/stale + note，并保留上一交易日值（读侧 /api/v1/market/bond-yield 不变）。
@@ -48,7 +49,7 @@ VALUE_MIN, VALUE_MAX = 0.2, 12.0
 
 CHINABOND_URL = "https://yield.chinabond.com.cn/cbweb-pbc-web/pbc/historyQuery"
 SINA_CN10Y_URL = "https://bond.finance.sina.com.cn/hq/gb/daily?symbol=CN10YT"
-EM_TREASURY_URL = "https://datacenter.eastmoney.com/api/data/get"
+EM_TREASURY_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 HTTP_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -135,22 +136,49 @@ def fetch_chinabond(start: date, end: date) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# 免费源 2（降级）：akshare bond_zh_us_rate（东财数据中心中美国债收益率）
+# 免费源 2（降级）：东方财富数据中心 RPTA_WEB_TREASURYYIELD（中国 10 年国债收益率）
 # ---------------------------------------------------------------------------
-def fetch_akshare(start: date, end: date) -> list[dict[str, Any]]:
-    """akshare bond_zh_us_rate 的 10 年中国国债列（东财数据中心）。"""
-    import akshare as ak  # noqa: PLC0415 - 重依赖，惰性导入
-
-    frame = ak.bond_zh_us_rate(start_date=start.strftime("%Y%m%d"))
-    if frame is None or getattr(frame, "empty", True):
-        raise RiskFreeUnavailable("akshare bond_zh_us_rate 返回空")
+def fetch_eastmoney(start: date, end: date) -> list[dict[str, Any]]:
+    """直连东方财富数据中心 RPTA_WEB_TREASURYYIELD 获取 10Y 中国国债收益率。"""
+    headers = dict(HTTP_HEADERS, Referer="https://data.eastmoney.com/")
     rows: list[dict[str, Any]] = []
-    for _, item in frame.iterrows():
-        rows.append({
-            "trade_date": item.get("日期"),
-            "value": item.get("中国国债收益率10年"),
-        })
-    return normalize_rows(rows, source="akshare_bond_zh_us_rate")
+    page = 1
+    page_size = 500
+    while page <= 50:
+        params = {
+            "reportName": "RPTA_WEB_TREASURYYIELD",
+            "columns": "SOLAR_DATE,EMM00166466",
+            "sortColumns": "SOLAR_DATE",
+            "sortTypes": "-1",
+            "pageNumber": str(page),
+            "pageSize": str(page_size),
+        }
+        response = requests.get(EM_TREASURY_URL, params=params, headers=headers, timeout=25)
+        response.raise_for_status()
+        payload = response.json()
+        result = payload.get("result") or {}
+        data = result.get("data") or []
+        if not data:
+            break
+        reached_before_start = False
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            day = _valid_date(item.get("SOLAR_DATE"))
+            if day is None:
+                continue
+            if day < start:
+                reached_before_start = True
+                continue
+            if day <= end:
+                rows.append({"trade_date": day, "value": item.get("EMM00166466")})
+        pages = int(result.get("pages") or 1)
+        if reached_before_start or page >= pages:
+            break
+        page += 1
+    if not rows:
+        raise RiskFreeUnavailable("东财 RPTA_WEB_TREASURYYIELD 返回空")
+    return normalize_rows(rows, source="em_treasury_yield")
 
 
 # ---------------------------------------------------------------------------
@@ -173,10 +201,10 @@ def fetch_sina(start: date, end: date) -> list[dict[str, Any]]:
 
 FETCHERS: dict[str, Callable[[date, date], list[dict[str, Any]]]] = {
     "chinabond": fetch_chinabond,
-    "akshare": fetch_akshare,
+    "eastmoney": fetch_eastmoney,
     "sina": fetch_sina,
 }
-SOURCE_ORDER: tuple[str, ...] = ("chinabond", "akshare", "sina")
+SOURCE_ORDER: tuple[str, ...] = ("chinabond", "eastmoney", "sina")
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +304,8 @@ def run(
         "dry_run": dry_run,
         "failures": [],
     }
-    for name in SOURCE_ORDER:
+    ordered_names = list(SOURCE_ORDER) + [k for k in fetch_map if k not in SOURCE_ORDER]
+    for name in ordered_names:
         fetcher = fetch_map.get(name)
         if fetcher is None:
             continue

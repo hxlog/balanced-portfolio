@@ -32,7 +32,9 @@ class OtcPriceIn(BaseModel):
     vol: float = Field(gt=0, description="成交波动率")
     notional: float = Field(default=10_000_000.0, gt=0)
 
-    day_count: str = "ACT365"                 # ACT365 / ACT360 / BUS252
+    day_count: str = "ACT365"                 # ACT365 / ACT360 / BUS252 (兼容旧字段)
+    coupon_day_count: str = "ACT365"          # 票息/补偿应计口径 (金标默认 ACT365)
+    discount_day_count: str = "BUS252"        # 折现与解析期限口径 (金标默认 BUS252)
     t_step_per_year: int = 252
     n_paths: int = Field(default=500_000, ge=1_000, le=2_000_000)
     mc_batch: int = Field(default=20_000, ge=1_000, le=200_000)
@@ -62,6 +64,8 @@ class OtcPriceIn(BaseModel):
 
     # 障碍
     rebate: Optional[float] = None
+    rebate_mode: str = "fixed"                # fixed (固定金额) / annualized (年化累计补偿)
+    rebate_rate: Optional[float] = None       # 年化补偿率 (rebate_mode='annualized' 时使用)
     parti: Optional[float] = None
     updown: Optional[str] = None              # up / down
     inout: Optional[str] = None              # in / out
@@ -80,6 +84,20 @@ class OtcPriceIn(BaseModel):
     def _dir(cls, v: str) -> str:
         if v not in ("buy", "sell"):
             raise ValueError("交易方向须为 buy/sell")
+        return v
+
+    @field_validator("day_count", "coupon_day_count", "discount_day_count")
+    @classmethod
+    def _day_count_val(cls, v: str) -> str:
+        if v not in ("ACT365", "ACT360", "BUS252"):
+            raise ValueError(f"未知计息口径: {v}")
+        return v
+
+    @field_validator("rebate_mode")
+    @classmethod
+    def _rebate_mode_val(cls, v: str) -> str:
+        if v not in ("fixed", "annualized"):
+            raise ValueError("rebate_mode 须为 fixed 或 annualized")
         return v
 
     @model_validator(mode="after")

@@ -9,8 +9,11 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
@@ -48,6 +51,21 @@ COOLDOWN_SECONDS = 300.0
 
 class ChannelBanned(RuntimeError):
     """通道处于熔断冷却期；调用方应换源或等待。"""
+
+
+def retry_after_seconds(value: str | None) -> float | None:
+    """兼容 Retry-After 的秒数和 HTTP-date 两种形式。"""
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+        return seconds if math.isfinite(seconds) and seconds >= 0 else None
+    except (ValueError, TypeError):
+        try:
+            until = parsedate_to_datetime(value)
+            return max(0.0, (until - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 @dataclass
@@ -104,6 +122,7 @@ class Channel:
         sleep: Callable[[float], None] = time.sleep,
         transport: Any | None = None,
         bucket: TokenBucket | None = None,
+        concurrency: int = 1,
     ) -> None:
         self.source = source
         self.channel_kind = channel_kind
@@ -118,7 +137,9 @@ class Channel:
         self._failures = 0
         self._banned_until = 0.0
         self._bucket = bucket or TokenBucket(rate_per_sec, clock=clock, sleep=sleep)
-        self._transport = transport if transport is not None else self._build_transport(proxy)
+        self._slots = threading.BoundedSemaphore(concurrency)
+        self._sessions = threading.local()
+        self._transport = transport
 
     # -- transport -----------------------------------------------------
     def _build_transport(self, proxy: str | None) -> Any:
@@ -161,7 +182,7 @@ class Channel:
         with self._lock:
             self._failures += 1
             if self._failures >= self._max_failures:
-                self._banned_until = self._clock() + self._cooldown
+                self._banned_until = max(self._banned_until, self._clock() + self._cooldown)
                 logger.warning(
                     "[%s] %s 连续失败 %d 次，熔断 %.0fs: %s",
                     self.channel_kind, self.source, self._failures, self._cooldown, reason,
@@ -172,22 +193,46 @@ class Channel:
     def throttle(self) -> float:
         """仅按源全局限速获取令牌（供 akshare 等自建 HTTP 的适配器复用限速）。"""
         self._check_ban()
-        return self._bucket.acquire()
+        wait = self._bucket.acquire()
+        self._check_ban()
+        return wait
 
     def get(self, url: str, *, timeout: float | None = None, **kw: Any) -> Any:
-        self._check_ban()
-        self._bucket.acquire()
+        return self._request("get", url, timeout, **kw)
+
+    def post(self, url: str, *, timeout: float | None = None, **kw: Any) -> Any:
+        return self._request("post", url, timeout, **kw)
+
+    def _request(self, method: str, url: str, timeout: float | None, **kw: Any) -> Any:
+        with self._slots:
+            self.throttle()
+            if self._transport is not None:
+                session = self._transport
+            else:
+                if not hasattr(self._sessions, "session"):
+                    self._sessions.session = self._build_transport(self.proxy)
+                session = self._sessions.session
+            return self._send(getattr(session, method), url, timeout, **kw)
+
+    def _send(self, request: Callable, url: str, timeout: float | None, **kw: Any) -> Any:
         started = self._clock()
         try:
-            response = self._transport.get(url, timeout=timeout or self.timeout, **kw)
+            response = request(url, timeout=timeout or self.timeout, **kw)
         except Exception as exc:  # noqa: BLE001 - 连接级失败统一熔断计数
             self._fail(self._clock() - started, type(exc).__name__)
             raise
         latency = self._clock() - started
         status = int(getattr(response, "status_code", 200) or 200)
-        if status == 429 or status >= 500:
+        if status >= 400:
             self._fail(latency, f"http {status}")
-            return response
+            headers = getattr(response, "headers", {}) or {}
+            retry = retry_after_seconds(headers.get("Retry-After") or headers.get("retry-after"))
+            if status in (403, 429) or status >= 500 or retry is not None:
+                delay = self._cooldown if retry is None else max(1.0, retry)
+                with self._lock:
+                    self._banned_until = max(self._banned_until, self._clock() + delay)
+                raise ChannelBanned(f"{self.source} HTTP {status}，暂停 {delay:.0f}s")
+            raise RuntimeError(f"{self.source} HTTP {status}")
         with self._lock:
             self._failures = 0
         self.metrics.record(ok=True, latency_s=latency)
@@ -213,6 +258,7 @@ class ChannelManager:
         self._config = config
         self._sources = dict(sources or SOURCES)
         self._channels: dict[str, Channel] = {}
+        self._manager_lock = threading.Lock()
         self._buckets: dict[str, TokenBucket] = {}
         self._proxy_for = {
             "direct": None,
@@ -228,6 +274,10 @@ class ChannelManager:
         return proxy, channel_kind if proxy else "direct"
 
     def get(self, source: str) -> Channel:
+        with self._manager_lock:
+            return self._get_or_create(source)
+
+    def _get_or_create(self, source: str) -> Channel:
         channel = self._channels.get(source)
         if channel is not None:
             return channel
@@ -242,25 +292,14 @@ class ChannelManager:
             proxy=proxy,
             rate_per_sec=spec.rate_per_sec,
             bucket=bucket,
+            concurrency=min(spec.concurrency, self._config.workers),
         )
         self._channels[source] = channel
         return channel
 
     def spawn(self, source: str) -> Channel:
-        """为多线程抓取创建独立会话（共享同源全局限速桶，防限流）。"""
-        spec = self._sources.get(source)
-        if spec is None:
-            raise KeyError(f"未注册源: {source}")
-        proxy, kind = self._proxy(spec.channel)
-        bucket = self._buckets.setdefault(spec.name, TokenBucket(spec.rate_per_sec))
-        return Channel(
-            spec.name,
-            channel_kind=kind,
-            proxy=proxy,
-            rate_per_sec=spec.rate_per_sec,
-            bucket=bucket,
-            transport=None,
-        )
+        """会话按线程分开，速率、并发上限、熔断和统计在同源共享。"""
+        return self.get(source)
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
         return {

@@ -63,30 +63,38 @@ def compute_attribution(
     name_map = name_map or {}
     quad_map = quad_map or {}
 
-    if daily_weights is None or daily_weights.shape[0] < 2:
+    if daily_weights is None or daily_weights.empty or nav.empty:
         return _empty()
 
     assets = list(daily_weights.columns)
-    # 建仓日无收益, 取其后的进入权重与对应日收益(与回测口径一致)
-    W_df = daily_weights.iloc[1:]
+    # 仅建仓一天也需要解释首日费用，此时尚未获得任何资产收益。
+    entry_only = len(daily_weights) == 1
+    W_df = daily_weights if entry_only else daily_weights.iloc[1:]
     dates = W_df.index
     if len(dates) < 1 or not assets:
         return _empty()
 
     W = W_df.values.astype(float)                                            # (T, n)
     R = asset_returns.reindex(index=dates, columns=assets).fillna(0.0).values  # (T, n)
+    if entry_only:
+        R = np.zeros_like(R)
 
     contrib = W * R                       # (T, n) 各资产日贡献
     rp = contrib.sum(axis=1)              # (T,) 税前组合日收益
     explained_total = float(np.prod(1.0 + rp) - 1.0)
 
     if bench_ret is not None:
-        rb = pd.Series(bench_ret).reindex(dates).astype(float).fillna(0.0).values
+        rb = pd.Series(bench_ret).reindex(dates).astype(float).values
     else:
         rb = np.zeros(len(dates))
 
-    var_b = float(np.var(rb))
-    beta = float(np.cov(rp, rb)[0, 1] / var_b) if var_b > 1e-18 and len(rp) > 1 else 0.0
+    common = np.isfinite(rb)
+    var_b = float(np.var(rb[common])) if common.any() else 0.0
+    beta = (
+        float(np.cov(rp[common], rb[common], ddof=0)[0, 1] / var_b)
+        if var_b > 1e-18 and common.sum() > 1 else 0.0
+    )
+    rb = np.where(common, rb, 0.0)
 
     wbar = W.mean(axis=0)                  # (n,) 平均(战略)权重
 
@@ -94,24 +102,24 @@ def compute_attribution(
     selection_t = (wbar * R).sum(axis=1) - beta * rb
     timing_t = ((W - wbar) * R).sum(axis=1)
 
-    # 逐日交易成本(建仓日及再平衡日>0, 其余为0), Carino 链接后从时序调仓中扣除
-    costs_aligned = np.zeros(len(dates))
+    # 毛收益用 Carino 分配；逐日成本在收益结算后扣，拖累包含首日与复利效应。
+    cost_c = 0.0
     if daily_costs is not None:
-        cost_series = pd.Series(daily_costs).reindex(dates).fillna(0.0)
-        costs_aligned = cost_series.values.astype(float)
+        cost_series = pd.Series(daily_costs).reindex(daily_weights.index).fillna(0.0)
+        cost_c = float((1.0 + explained_total) * (1.0 - np.prod(1.0 - cost_series)))
 
     k = _carino_coeffs(rp, explained_total)
     sys_c = float(np.sum(k * systematic_t))
     sel_c = float(np.sum(k * selection_t))
     tim_c = float(np.sum(k * timing_t))
-    cost_c = float(np.sum(k * costs_aligned))
 
     # 扣费后时序调仓净贡献（成本归入时序调仓）
     tim_c_net = tim_c - cost_c
 
     # 实际净值总收益(含费/滑点); 残差 = 实际 − 税前解释(仅保留 Carino 链接近似误差)
     nav = pd.Series(nav).dropna()
-    port_total = float(nav.iloc[-1] / nav.iloc[0] - 1.0) if len(nav) > 1 else explained_total
+    entry_base = 1.0 if daily_costs is not None else float(nav.iloc[0])
+    port_total = float(nav.iloc[-1] / entry_base - 1.0)
     residual = port_total - (sys_c + sel_c + tim_c_net)
 
     summary = {
@@ -161,7 +169,8 @@ def compute_attribution(
             ei = int(np.searchsorted(nav_idx.values, np.datetime64(end)))
             si = min(max(si, 0), len(nav_vals) - 1)
             ei = min(max(ei, 0), len(nav_vals) - 1)
-            r_int = float(nav_vals[ei] / nav_vals[si] - 1.0) if nav_vals[si] else 0.0
+            base = entry_base if i == 0 and si == 0 else nav_vals[si]
+            r_int = float(nav_vals[ei] / base - 1.0) if base else 0.0
             interval_rets.append(r_int)
             spans.append((rebalances[i].get("trade_date"),
                           rebalances[i + 1].get("trade_date") if i + 1 < len(rebalances) else nav.index[-1]))

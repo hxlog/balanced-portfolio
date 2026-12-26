@@ -26,6 +26,14 @@ def _fake_conn():
     yield MagicMock()
 
 
+def _token_dep(scope: str | None = None):
+    def dependency() -> dict:
+        # 该文件验证数据契约；未授权拒绝由 test_internal_guard 单独覆盖。
+        return {"token_id": "test", "name": "pytest", "scopes": [scope or "valuation"]}
+
+    return dependency
+
+
 @pytest.fixture
 def client(monkeypatch):
     store: dict[str, object] = {}
@@ -40,6 +48,7 @@ def client(monkeypatch):
     monkeypatch.setattr(valuation.cache, "get_json", fake_get_json)
     monkeypatch.setattr(valuation.cache, "set_json", fake_set_json)
     monkeypatch.setattr(valuation.db, "get_conn", _fake_conn)
+    monkeypatch.setattr(valuation.auth, "require_api_token", _token_dep)
 
     app = FastAPI()
     valuation.register_routes(app)
@@ -155,26 +164,41 @@ def test_v1_indices_cache_hit_and_pagination(client, monkeypatch):
 
 def test_v1_market_mvi_returns_latest_and_history(client, monkeypatch):
     test_client, _ = client
+    method_version = "mvi-daily-v2"
     latest = {
         "as_of": "2026-11-27",
-        "mvi": 31.38,
-        "cheap_score": 68.62,
-        "risk_score": 66.92,
-        "zone": "低估",
-        "factors": {"PE 分位（反向）": 69.81},
-        "weights": {"PE 分位（反向）": 0.1686},
-        "contributions": {"PE 分位（反向）": 11.77},
-        "risk_factors": {"波动率分位": 54.92, "回撤分位": 81.59},
+        "method_version": method_version,
+        "mvi": 61.38,
+        "valuation_score": 38.62,
+        "risk_score": 36.92,
+        "regime": "机会占优",
     }
     history = [
-        {"as_of": "2026-11-20", "mvi": 35.42, "risk": 56.88},
-        {"as_of": "2026-11-27", "mvi": 31.38, "risk": 66.92},
+        {
+            "as_of": "2026-11-20", "method_version": method_version,
+            "mvi": 58.42, "valuation_score": 42.0, "risk_score": 44.0,
+        },
+        {
+            "as_of": "2026-11-27", "method_version": method_version,
+            "mvi": 61.38, "valuation_score": 38.62, "risk_score": 36.92,
+        },
     ]
+    validation = {
+        "passed": True,
+        "method_version": method_version,
+        "benchmark": "000300",
+        "horizon_days": 252,
+        "rank_ic": 0.21,
+        "icir": 0.63,
+        "n": 120,
+        "as_of": "2026-11-27",
+    }
     _install_repo(
         monkeypatch,
         get_market_valuation_index_range={
             "latest": latest,
             "history": history,
+            "validation": validation,
             "range": "5y",
             "start": date(2021, 11, 27),
         },
@@ -184,9 +208,11 @@ def test_v1_market_mvi_returns_latest_and_history(client, monkeypatch):
 
     assert resp.status_code == 200
     body = resp.json()
-    assert body["data"]["latest"]["mvi"] == pytest.approx(31.38)
-    assert body["data"]["latest"]["zone"] == "低估"
+    assert body["data"]["latest"]["mvi"] == pytest.approx(61.38)
+    assert body["data"]["latest"]["regime"] == "机会占优"
+    assert body["data"]["latest"]["method_version"] == method_version
     assert body["data"]["history"] == history
+    assert body["data"]["validation"]["passed"] is True
     assert body["meta"]["rows"] == 2
     assert body["meta"]["range"] == "5y"
 
@@ -204,11 +230,26 @@ def test_v1_mvi_overlay_rejects_unsupported_index(client, monkeypatch):
 
 def test_v1_mvi_overlay_missing_price_data_is_explicit_not_fabricated(client, monkeypatch):
     test_client, _ = client
+    method_version = "mvi-daily-v2"
+    latest = {
+        "as_of": "2026-11-27", "method_version": method_version,
+        "mvi": 61.38, "valuation_score": 38.62, "risk_score": 36.92, "regime": "机会占优",
+    }
+    validation = {
+        "passed": True, "method_version": method_version, "benchmark": "000300",
+        "horizon_days": 252, "rank_ic": 0.21, "icir": 0.63, "n": 120, "as_of": "2026-11-27",
+    }
+    mvi_points = [{
+        "as_of": "2026-11-27", "method_version": method_version,
+        "mvi": 61.38, "valuation_score": 38.62, "risk_score": 36.92,
+    }]
     payload = {
+        "latest": latest,
+        "validation": validation,
         "index_code": "000985",
         "name": "中证全指",
         "series": [],
-        "mvi": [{"as_of": "2026-11-27", "mvi": 31.38, "risk": 66.92}],
+        "mvi": mvi_points,
         "range": "5y",
         "coverage_start": None,
         "coverage_end": None,
@@ -224,7 +265,7 @@ def test_v1_mvi_overlay_missing_price_data_is_explicit_not_fabricated(client, mo
     assert resp.status_code == 200
     body = resp.json()
     assert body["data"]["series"] == []
-    assert body["data"]["mvi"][0]["mvi"] == pytest.approx(31.38)
+    assert body["data"]["mvi"][0]["mvi"] == pytest.approx(61.38)
     assert body["meta"]["missing"] is True
     assert body["meta"]["reason"] == "no_price_data_for_overlay"
     repo.get_market_mvi_overlay.assert_called_once()
@@ -237,11 +278,23 @@ def test_v1_mvi_overlay_calls_repository_with_matching_signature(client, monkeyp
     """回归：路由必须用 range_key= 调用仓储；MagicMock 会吞掉错误参数名，
     这里用真实签名的函数兜底，参数名不一致时会 TypeError -> 500。"""
     test_client, _ = client
+    method_version = "mvi-daily-v2"
     payload = {
+        "latest": {
+            "as_of": "2026-11-27", "method_version": method_version,
+            "mvi": 61.38, "valuation_score": 38.62, "risk_score": 36.92, "regime": "机会占优",
+        },
+        "validation": {
+            "passed": True, "method_version": method_version, "benchmark": "000300",
+            "horizon_days": 252, "rank_ic": 0.21, "icir": 0.63, "n": 120, "as_of": "2026-11-27",
+        },
         "index_code": "000300",
         "name": "沪深300",
         "series": [{"trade_date": date(2026, 11, 27), "close": 4010.5}],
-        "mvi": [],
+        "mvi": [{
+            "as_of": "2026-11-27", "method_version": method_version,
+            "mvi": 61.38, "valuation_score": 38.62, "risk_score": 36.92,
+        }],
         "range": "5y",
         "missing": False,
         "reason": None,
@@ -263,14 +316,26 @@ def test_v1_mvi_overlay_calls_repository_with_matching_signature(client, monkeyp
 
 def test_v1_mvi_overlay_returns_index_price_series(client, monkeypatch):
     test_client, _ = client
+    method_version = "mvi-daily-v2"
     payload = {
+        "latest": {
+            "as_of": "2026-11-27", "method_version": method_version,
+            "mvi": 61.38, "valuation_score": 38.62, "risk_score": 36.92, "regime": "机会占优",
+        },
+        "validation": {
+            "passed": True, "method_version": method_version, "benchmark": "000300",
+            "horizon_days": 252, "rank_ic": 0.21, "icir": 0.63, "n": 120, "as_of": "2026-11-27",
+        },
         "index_code": "000300",
         "name": "沪深300",
         "series": [
             {"trade_date": date(2026, 11, 26), "close": 4000.0},
             {"trade_date": date(2026, 11, 27), "close": 4010.5},
         ],
-        "mvi": [{"as_of": "2026-11-27", "mvi": 31.38, "risk": 66.92}],
+        "mvi": [{
+            "as_of": "2026-11-27", "method_version": method_version,
+            "mvi": 61.38, "valuation_score": 38.62, "risk_score": 36.92,
+        }],
         "range": "5y",
         "coverage_start": date(2017, 1, 3),
         "coverage_end": date(2026, 11, 27),
@@ -360,6 +425,8 @@ def test_v1_mvi_overlay_no_price_no_mvi_does_not_fabricate_today(client, monkeyp
     """P2：无价格且无 MVI 时 meta.as_of 必须为 None，不得用 date.today() 造新鲜度。"""
     test_client, _ = client
     payload = {
+        "latest": None,
+        "validation": None,
         "index_code": "000985",
         "name": "中证全指",
         "series": [],

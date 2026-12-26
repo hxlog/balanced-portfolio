@@ -36,7 +36,7 @@ from bp_etl.health import (
     upsert_backlog,
     upsert_dataset_state,
 )
-from bp_etl.quality import QualityIssue, QualityReport, evaluate, sanitize_bars
+from bp_etl.quality import QualityIssue, QualityReport, evaluate, sanitize_bars, sanitize_navs
 from bp_etl.registry import REGISTRY, DatasetSpec
 from bp_etl.writer import refresh_coverage, write_bars, write_navs
 
@@ -76,6 +76,7 @@ class WaveResult:
     fetched: int = 0
     written: int = 0
     coverage: float = 0.0
+    missing: int = 0
     ok: bool = False
     skipped: bool = False
     skip_reason: str = ""
@@ -156,7 +157,7 @@ class Orchestrator:
     def confirmed_trade_date(
         self, conn: Any, close_kind: str, now: datetime | None = None
     ) -> date | None:
-        now = now or self._now_fn()
+        now = (now or self._now_fn()).astimezone(CN)
         candidate = self.latest_trading_day(conn, now.date())
         if candidate is None:
             return None
@@ -208,11 +209,21 @@ class Orchestrator:
         if runner is None:
             raise KeyError(f"dataset 未注册 runner: {dataset}")
         spec = runner.spec
-        now = now or self._now_fn()
+        now = (now or self._now_fn()).astimezone(CN)
         result = WaveResult(dataset=dataset, adjust=adjust, trade_date=trade_date or now.date(), wave=wave)
+        if adjust not in spec.schedule_start:
+            raise ValueError(f"{dataset} 不支持 {adjust!r}")
         if not force and now.timetz().replace(tzinfo=None) < spec.schedule_start[adjust]:
             result.skipped = True
             result.skip_reason = "before_schedule"
+            return result
+        if trade_date is not None and (
+            trade_date > now.date()
+            or (trade_date == now.date() and now.time() < CLOSE_TIMES[spec.close_confirm])
+            or (spec.close_confirm in ("A", "FUND") and trade_date.weekday() >= 5)
+        ):
+            result.skipped = True
+            result.skip_reason = "unconfirmed_date"
             return result
         with self._conn_factory() as conn:
             if not self._try_lock(conn, dataset):
@@ -232,11 +243,27 @@ class Orchestrator:
                     result.skip_reason = "already_done"
                     result.ok = True
                     return result
-                codes = runner.universe(conn)
+                universe_on = getattr(runner, "universe_on", None)
+                if callable(universe_on):
+                    if self.latest_trading_day(conn, trade_date) != trade_date:
+                        result.skipped = True
+                        result.skip_reason = "unconfirmed_calendar"
+                        return result
+                    codes = universe_on(conn, trade_date)
+                else:
+                    codes = runner.universe(conn)
                 # 验证模式（源大面积降级时）：不再抓取，直接按库内当日覆盖判定是否追平；
                 # 用于已由回退/因子路径补齐后，让 state 正常推进（否则会永远卡在"未追平"）。
                 if (os.getenv("BP_ETL_VERIFY_ONLY") or "off").strip().lower() in ("1", "on", "true", "yes"):
                     rows = []
+                elif callable(universe_on):
+                    # 同一连接读取已落库标的，网络请求前结束事务，保留 session 级锁。
+                    present = self._db_present_symbols(conn, spec, trade_date, adjust)
+                    pending = [code for code in codes if code not in present]
+                    conn.commit()
+                    rows = runner.fetch(
+                        adjust, pending, trade_date, self.channels, conn=conn, today=now.date()
+                    ) if pending else []
                 else:
                     rows = runner.fetch(adjust, codes, trade_date, self.channels)
                 expected = len(codes)
@@ -247,8 +274,22 @@ class Orchestrator:
                     except TypeError:
                         expected = int(expected_fn(conn, trade_date) or expected)
                 return self._persist(conn, spec, result, codes, rows, now, expected)
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 self._unlock(conn, dataset)
+
+    @staticmethod
+    def _valid_condition(spec: DatasetSpec, adjust: str) -> str:
+        if spec.value_kind == "nav":
+            return " AND nav>0 AND nav<'Infinity'::numeric AND (acc_nav IS NULL OR (acc_nav>0 AND acc_nav<'Infinity'::numeric))"
+        suffix = " AND close>0 AND close<'Infinity'::numeric"
+        if adjust == "qfq" and spec.name in ("a_stock", "etf"):
+            suffix += " AND source='local_qfq'"
+        if adjust == "hfq" and spec.name == "etf":
+            suffix += " AND source NOT LIKE '%%:ratio'"
+        return suffix
 
     def _db_coverage(
         self,
@@ -274,27 +315,31 @@ class Orchestrator:
             if spec.value_kind == "nav":
                 if keys is None:
                     cur.execute(
-                        "SELECT count(DISTINCT fund_code) FROM bp_fund_nav_daily WHERE trade_date = %s",
+                        "SELECT count(DISTINCT fund_code) FROM bp_fund_nav_daily WHERE trade_date = %s"
+                        + self._valid_condition(spec, adjust),
                         (trade_date,),
                     )
                 else:
                     cur.execute(
                         "SELECT count(DISTINCT fund_code) FROM bp_fund_nav_daily"
-                        " WHERE trade_date = %s AND fund_code = ANY(%s)",
+                        " WHERE trade_date = %s AND fund_code = ANY(%s)"
+                        + self._valid_condition(spec, adjust),
                         (trade_date, keys),
                     )
             else:
                 if keys is None:
                     cur.execute(
                         f"SELECT count(DISTINCT {spec.key_column}) FROM {spec.table}"
-                        " WHERE trade_date = %s AND adjust = %s",
+                        " WHERE trade_date = %s AND adjust = %s"
+                        + self._valid_condition(spec, adjust),
                         (trade_date, adjust),
                     )
                 else:
                     cur.execute(
                         f"SELECT count(DISTINCT {spec.key_column}) FROM {spec.table}"
                         " WHERE trade_date = %s AND adjust = %s"
-                        f" AND {spec.key_column} = ANY(%s)",
+                        f" AND {spec.key_column} = ANY(%s)"
+                        + self._valid_condition(spec, adjust),
                         (trade_date, adjust, keys),
                     )
             row = cur.fetchone()
@@ -307,13 +352,15 @@ class Orchestrator:
         with conn.cursor() as cur:
             if spec.value_kind == "nav":
                 cur.execute(
-                    "SELECT DISTINCT fund_code FROM bp_fund_nav_daily WHERE trade_date = %s",
+                    "SELECT DISTINCT fund_code FROM bp_fund_nav_daily WHERE trade_date = %s"
+                    + self._valid_condition(spec, adjust),
                     (trade_date,),
                 )
             else:
                 cur.execute(
                     f"SELECT DISTINCT {spec.key_column} FROM {spec.table}"
-                    " WHERE trade_date = %s AND adjust = %s",
+                    " WHERE trade_date = %s AND adjust = %s"
+                    + self._valid_condition(spec, adjust),
                     (trade_date, adjust),
                 )
             return {row[0] for row in cur.fetchall()}
@@ -337,17 +384,32 @@ class Orchestrator:
         run_id = start_run(conn, run)
         issues: list[QualityIssue] = []
         if spec.value_kind == "nav":
-            written = write_navs(conn, rows) if self._write_enabled else 0
+            good, issues = sanitize_navs(rows, trade_date, codes)
+            written = write_navs(conn, good) if self._write_enabled else 0
+            if self._write_enabled:
+                refresh_coverage(conn, spec, [r.fund_code for r in good])
             coverage = (
                 self._db_coverage(
                     conn, spec, trade_date, result.adjust, expected, codes=codes
                 )
                 if self._write_enabled
-                else 0.0
+                else (len(good) / expected if expected else 0.0)
             )
             report = QualityReport(ok=coverage >= spec.coverage_min, coverage=coverage)
         else:
             good, issues = sanitize_bars(spec.name, rows, today=now.date())
+            if spec.name in ("a_stock", "etf"):
+                eligible = set(codes)
+                matched = []
+                for bar in good:
+                    if bar.symbol in eligible and bar.trade_date == trade_date and bar.adjust == result.adjust:
+                        matched.append(bar)
+                    else:
+                        issues.append(QualityIssue(
+                            spec.name, "unexpected_bar", "error", bar.symbol, bar.trade_date,
+                            {"source": bar.source, "adjust": bar.adjust, "requested_day": str(trade_date)},
+                        ))
+                good = matched
             written = write_bars(conn, spec, good) if self._write_enabled else 0
             if self._write_enabled:
                 refresh_coverage(conn, spec, sorted({bar.symbol for bar in good}))
@@ -378,38 +440,32 @@ class Orchestrator:
 
         if self._write_enabled:
             present = self._db_present_symbols(conn, spec, trade_date, result.adjust)
-            if spec.value_kind == "nav":
-                got_symbols = {row.fund_code for row in rows if row.trade_date == trade_date}
-                missing = [code for code in codes if code not in got_symbols]
-            else:
-                missing = [code for code in codes if code not in present]
         else:
-            got_symbols = (
-                {row.fund_code for row in rows if row.trade_date == trade_date}
+            present = (
+                {row.fund_code for row in good if row.trade_date == trade_date}
                 if spec.value_kind == "nav"
-                else {bar.symbol for bar in rows if bar.trade_date == trade_date}
+                else {bar.symbol for bar in good if bar.trade_date == trade_date}
             )
-            missing = [code for code in codes if code not in got_symbols]
+        missing = [code for code in codes if code not in present]
+        result.missing = len(missing)
 
         run.status = "ok" if report.ok else "catching_up"
         run.achieved_coverage = report.coverage
         run.rows_written = written
         run.errors = len([issue for issue in issues if issue.severity == "error"])
-        run.detail = {"adjust": result.adjust, "missing": len(missing), "issues": len(issues)}
+        run.detail = {"adjust": result.adjust, "expected": expected, "missing": len(missing), "issues": len(issues)}
         finish_run(conn, run_id, run)
         record_issues(conn, issues)
         self._record_source_health(conn, spec, trade_date, report.coverage)
 
-        if report.ok:
-            if self._write_enabled:
-                upsert_dataset_state(conn, spec.name, result.adjust, trade_date, run_id)
-                clear_backlog(conn, spec.name, trade_date, result.adjust)
-        else:
+        if report.ok and self._write_enabled:
+            upsert_dataset_state(conn, spec.name, result.adjust, trade_date, run_id)
+        if missing or not report.ok:
             result.next_retry_in = retry_interval(result.wave)
             if self._write_enabled:
                 # 对账：本波已入库的标的不再属于 backlog。否则「后来补上」的条目
                 # 会永久重试（2026-12-04 港股 backlog 膨胀到 1,455 条，其中 1,235 条已有数据）。
-                satisfied = [code for code in codes if code not in set(missing)]
+                satisfied = [code for code in codes if code in present]
                 if satisfied:
                     clear_backlog(conn, spec.name, trade_date, result.adjust, satisfied)
                 upsert_backlog(
@@ -418,9 +474,11 @@ class Orchestrator:
                     trade_date=trade_date,
                     adjust=result.adjust,
                     symbols=missing,
-                    reason=f"coverage={report.coverage:.4f}<{spec.coverage_min}",
+                    reason=f"coverage={report.coverage:.4f} missing={len(missing)}",
                     next_retry_at=now + result.next_retry_in,
                 )
+        elif self._write_enabled:
+            clear_backlog(conn, spec.name, trade_date, result.adjust)
         conn.commit()
         self._maybe_refresh_legacy_clean(conn, spec, now, result, report)
         self._record_dataset_freshness(conn, spec, trade_date, result, report)
@@ -487,13 +545,14 @@ class Orchestrator:
                 conn,
                 key,
                 trade_date,
-                status="ok" if report.ok else "lagging",
+                status="ok" if report.ok and result.missing == 0 else "lagging",
                 source="bp_etl",
                 meta={
                     "dataset": spec.name,
                     "adjust": result.adjust,
                     "coverage": round(float(report.coverage or 0.0), 6),
                     "written": int(result.written or 0),
+                    "missing": result.missing,
                     "wave": result.wave,
                 },
             )
@@ -641,13 +700,14 @@ class Orchestrator:
                     # 旧链 universe 口径收敛（9,600 -> 可交易子集）后，旧 universe 的
                     # symbol 行永远不会被重放（9,434/9,496 条空转的根因），每轮先按
                     # 当前 universe 删除这些行；universe 为空（异常态）时不动 backlog。
+                    universe_on = getattr(runner, "universe_on", None)
                     try:
-                        codes = runner.universe(conn)
+                        codes = [] if callable(universe_on) else runner.universe(conn)
                     except Exception:  # noqa: BLE001 - universe 异常不影响其它 dataset
                         logger.warning("backlog 对账取 universe 失败 dataset=%s", name, exc_info=True)
                         codes = []
                     expected = len(codes)
-                    if codes:
+                    if codes and self._write_enabled:
                         try:
                             pruned = prune_backlog_symbols(conn, name, adjust, codes)
                         except Exception:  # noqa: BLE001
@@ -666,25 +726,22 @@ class Orchestrator:
                     for trade_date in backlog_dates:
                         if limit is not None and len(outcomes) >= limit:
                             break
-                        # 覆盖率分母与波次一致：用 dataset 自己的「上一交易日活跃子集」
-                        # （hk 长期停牌/退市代码不能拉低分母，否则 backlog 永远对账不过）。
-                        expected = len(codes)
-                        expected_fn = getattr(runner, "expected_count", None)
-                        if callable(expected_fn):
-                            try:
-                                expected = int(expected_fn(conn, trade_date, adjust) or expected)
-                            except TypeError:
-                                expected = int(expected_fn(conn, trade_date) or expected)
+                        if callable(universe_on):
+                            codes = universe_on(conn, trade_date)
+                            if codes and self._write_enabled:
+                                prune_backlog_symbols(conn, name, adjust, codes, trade_date=trade_date)
+                        if not codes:
+                            continue
                         # 先按库内覆盖对账：历史缺口可能已被回退/因子路径补齐，
                         # 无需再发慢请求，直接清 backlog（避免每小时重复空跑）。
                         try:
                             coverage = self._db_coverage(
-                                conn, runner.spec, trade_date, adjust, expected,
+                                conn, runner.spec, trade_date, adjust, len(codes),
                                 codes=codes or None,
                             )
                         except Exception:  # noqa: BLE001
                             coverage = 0.0
-                        if coverage >= runner.spec.coverage_min:
+                        if coverage >= 1.0 and self._write_enabled:
                             cleared = clear_backlog(conn, name, trade_date, adjust)
                             # 缺口已被回退/因子路径补齐时，同步推进 dataset state：
                             # 只清 backlog 不推进 state 会让健康面板/审计一直显示滞后。
@@ -702,7 +759,7 @@ class Orchestrator:
                         # 必须落 bp_etl_quality_issue/health 告警，可审计。
                         age_days = (now.date() - trade_date).days
                         if (
-                            self._backlog_max_age_days is not None
+                            self._write_enabled and self._backlog_max_age_days is not None
                             and age_days > self._backlog_max_age_days
                         ):
                             dropped = clear_backlog(conn, name, trade_date, adjust)

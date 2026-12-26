@@ -7,32 +7,40 @@ from fastapi import Depends, FastAPI, Query
 
 from . import auth, db
 
+_COUNT_SQL = (
+    "SELECT count(*) FROM bp_stock_master"
+    " WHERE is_delisted = FALSE"
+    "   AND (%s::text IS NULL OR stock_code LIKE %s OR name ILIKE %s)"
+    "   AND (%s::text IS NULL OR industry_l1 = %s)"
+)
+_SEARCH_SQL = (
+    "SELECT stock_code, name, market, industry_l1, is_st FROM bp_stock_master"
+    " WHERE is_delisted = FALSE"
+    "   AND (%s::text IS NULL OR stock_code LIKE %s OR name ILIKE %s)"
+    "   AND (%s::text IS NULL OR industry_l1 = %s)"
+    " ORDER BY stock_code LIMIT %s OFFSET %s"
+)
+
 
 def register_routes(app: FastAPI) -> None:
     @app.get("/api/stocks/search")
     def stock_search(
-        q: Optional[str] = Query(None, description="代码前缀或名称关键字"),
-        industry: Optional[str] = Query(None, description="申万一级行业名"),
-        limit: int = Query(20, ge=1, le=100),
+        q: Optional[str] = Query(None, max_length=50, description="代码前缀或名称关键字"),
+        industry: Optional[str] = Query(None, max_length=40, description="申万一级行业名"),
+        limit: int = Query(20, ge=1, le=50),
         offset: int = Query(0, ge=0),
         _user: auth.UserContext | None = Depends(auth.optional_user),
     ) -> dict:
-        conditions = ["is_delisted = FALSE"]
-        params: list = []
-        if q:
-            conditions.append("(stock_code LIKE %s OR name ILIKE %s)")
-            params.extend([f"{q}%", f"%{q}%"])
-        if industry:
-            conditions.append("industry_l1 = %s")
-            params.append(industry)
-        where = " AND ".join(conditions)
+        keyword = q.strip() if q and q.strip() else None
+        ind = industry.strip() if industry and industry.strip() else None
+        prefix_like = f"{keyword}%" if keyword else None
+        name_like = f"%{keyword}%" if keyword else None
         with db.get_conn() as conn, conn.cursor() as cur:
-            cur.execute(f"SELECT count(*) FROM bp_stock_master WHERE {where}", params)
+            cur.execute(_COUNT_SQL, (keyword, prefix_like, name_like, ind, ind))
             total = int(cur.fetchone()[0])
             cur.execute(
-                f"SELECT stock_code, name, market, industry_l1, is_st FROM bp_stock_master "
-                f"WHERE {where} ORDER BY stock_code LIMIT %s OFFSET %s",
-                [*params, limit, offset],
+                _SEARCH_SQL,
+                (keyword, prefix_like, name_like, ind, ind, limit, offset),
             )
             items = [
                 {
@@ -60,5 +68,5 @@ def register_routes(app: FastAPI) -> None:
             rows = cur.fetchall()
         return {
             "data": [{"industry": row[0], "count": int(row[1])} for row in rows],
-            "meta": {"industries": len(rows)}
+            "meta": {"industries": len(rows)},
         }

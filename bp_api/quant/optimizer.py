@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 from typing import Optional
 
 import numpy as np
@@ -28,7 +29,7 @@ import pandas as pd
 from scipy.optimize import minimize
 
 DEFAULT_TRADING_DAYS = 244
-DEFAULT_RISK_FREE = 0.0
+DEFAULT_RISK_FREE = 0.015
 
 QUADRANTS = ["overheat", "stagflation", "recovery", "recession"]
 
@@ -42,31 +43,61 @@ def _regularize_cov(
     shrink: float = 0.05,
     diag_floor_rel: float = 1e-8,
     ridge_frac: float = 1e-5,
+    n_obs: Optional[int] = None,
 ) -> np.ndarray:
-    """协方差良态化: 对称化 + 对角下限 + Ledoit-Wolf 风格收缩 + Tikhonov Ridge。
+    """协方差良态化: 对称化 + 对角下限 + Ledoit-Wolf / OAS 收缩 + Tikhonov Ridge。
 
     治本: 防止 N>T/多重共线性/停牌零方差导致的奇异或病态 Σ 使 SLSQP/CCD
     在零空间方向步长失控、约束振荡不收敛、产出 NaN 权重。
 
     - 对称化: 消除浮点不对称。
     - 对角下限: 零方差(停牌/常数)品种方差抬到 avg_var * diag_floor_rel。
-    - 收缩: Σ_shrink = (1-δ)Σ + δ·avg_var·I, 抬高最小特征值(等价于向缩放单位阵收缩)。
+    - 收缩: 当 cond(Σ) > 1e4 或 T < 2N 时提升 Ledoit-Wolf/OAS 解析对角收缩强度 δ,
+      保证条件数有界; 良态且样本充足时保持默认 δ=0.05。
     - Ridge: Σ + λI (λ=ridge_frac·avg_var), 兜底严格正定, 等价目标函数 L2 正则。
-
-    正则后 λ_min ≥ δ·avg_var + λ > 0, 条件数有界; 对良态矩阵偏差 <5%。
-    固定 δ 而非逐窗最优 δ* 是因为 δ* 需逐观测 x_t x_tᵀ 范数, 会破坏回测前缀和 O(n²) 滚动技巧。
     """
     c = np.asarray(cov, dtype=float)
     if c.ndim == 1:
         c = np.diag(c)
     c = (c + c.T) / 2.0
     n = c.shape[0]
+    if n == 0:
+        return c
     diag = np.diag(c).copy()
     avg_var = float(max(diag.mean(), 1e-12))
     floor = max(avg_var * diag_floor_rel, 1e-14)
     diag = np.maximum(diag, floor)
     np.fill_diagonal(c, diag)
-    c = (1.0 - shrink) * c + shrink * avg_var * np.eye(n)
+
+    eff_shrink = float(shrink)
+    try:
+        eigvals = np.linalg.eigvalsh(c)
+        lam_min = float(eigvals[0])
+        lam_max = float(eigvals[-1])
+        cond = (lam_max / lam_min) if lam_min > 1e-15 else float("inf")
+    except np.linalg.LinAlgError:
+        lam_min, lam_max, cond = 0.0, avg_var, float("inf")
+
+    need_lw = (cond > 1e4) or (n_obs is not None and n_obs < 2 * n)
+    if need_lw and n >= 2:
+        if n_obs is not None and n_obs >= 2 and n_obs < 2 * n:
+            # Chen-Wiesel-Eldar-Hero Oracle Approximating Shrinkage (OAS) towards scaled I
+            tr_s = float(np.trace(c))
+            tr_s2 = float(np.sum(c * c))
+            denom = (n_obs + 1.0 - 2.0 / n) * max(tr_s2 - (tr_s * tr_s) / n, 1e-18)
+            numer = (1.0 - 2.0 / n) * tr_s2 + tr_s * tr_s
+            eff_shrink = float(np.clip(numer / denom, eff_shrink, 0.95))
+        if cond > 1e4:
+            # 确保收缩后条件数 <= 1e4 (若当前病态更严重, 取使 cond <= 1e4 的最小 δ)
+            target_cond = 1e4
+            denom_cond = (lam_max - avg_var) + target_cond * (avg_var - lam_min)
+            if denom_cond > 1e-18 and lam_max > target_cond * max(lam_min, 0.0):
+                req_delta = (lam_max - target_cond * lam_min) / denom_cond
+                eff_shrink = max(eff_shrink, float(np.clip(req_delta, 0.10, 0.95)))
+            else:
+                eff_shrink = max(eff_shrink, 0.25)
+
+    c = (1.0 - eff_shrink) * c + eff_shrink * avg_var * np.eye(n)
     c = c + max(ridge_frac * avg_var, 1e-14) * np.eye(n)
     return c
 
@@ -121,11 +152,16 @@ def _asset_ratio(returns: pd.DataFrame, ratio: str, rf_daily: float) -> pd.Serie
 # ---------------------------------------------------------------------
 # 约束求解 (SLSQP, 仅最大比率类目标使用)
 # ---------------------------------------------------------------------
+def weight_cap(n: int, max_weight: Optional[float]) -> float:
+    """检查活跃资产能否在不突破单资产上限的情况下满仓。"""
+    cap = 1.0 if max_weight is None else float(max_weight)
+    if not np.isfinite(cap) or not 0 < cap <= 1 or n * cap < 1 - 1e-12:
+        raise ValueError(f"权重上限 max_weight={cap} 与 {n} 个可配置资产不相容")
+    return cap
+
+
 def _bounds(n: int, max_weight: Optional[float]) -> list[tuple[float, float]]:
-    if max_weight is None:
-        hi = 1.0
-    else:
-        hi = max(float(max_weight), 1.0 / max(n, 1))
+    hi = weight_cap(n, max_weight)
     return [(0.0, hi)] * n
 
 
@@ -146,18 +182,23 @@ def _solve(obj, n: int, max_weight: Optional[float], extra_x0: Optional[list] = 
         if extra_x0:
             x0_list.extend(extra_x0)
     best = None
+    bounds = _bounds(n, max_weight)
     maxiter = int(os.getenv("BP_OPT_MAXITER", "200") or "200")
     ftol = float(os.getenv("BP_OPT_FTOL", "1e-8") or "1e-8")
     for x0 in x0_list:
         try:
             res = minimize(
                 obj, x0, method="SLSQP",
-                bounds=_bounds(n, max_weight), constraints=[_sum1()],
+                bounds=bounds, constraints=[_sum1()],
                 options={"maxiter": maxiter, "ftol": ftol},
             )
-            if res.success and (best is None or res.fun < best.fun):
+            if (
+                res.success and np.isfinite(res.fun) and np.isfinite(res.x).all()
+                and abs(res.x.sum() - 1.0) < 1e-7 and res.x.min() >= -1e-8
+                and res.x.max() <= bounds[0][1] + 1e-8 and (best is None or res.fun < best.fun)
+            ):
                 best = res
-        except Exception:  # noqa: BLE001
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
             continue
     return best
 
@@ -165,6 +206,104 @@ def _solve(obj, n: int, max_weight: Optional[float], extra_x0: Optional[list] = 
 # ---------------------------------------------------------------------
 # 风险预算 / ERC: Spinu 循环坐标下降 (CCD)
 # ---------------------------------------------------------------------
+def _solve_free_ccd(
+    sigma: np.ndarray,
+    b: np.ndarray,
+    free: list[int],
+    capped: list[int],
+    cap: float,
+    max_iter: int,
+    tol: float,
+) -> np.ndarray:
+    """在固定 capped 集合 w_i = cap 的条件下, 对 free 集合求解精确风险预算 CCD。
+
+    满足对所有 j ∈ free: w_j * (Σw)_j = λ * b_j 且 Σ_{j∈free} w_j = 1 - |capped| * cap。
+    """
+    n = sigma.shape[0]
+    w = np.zeros(n, dtype=float)
+    for i in capped:
+        w[i] = cap
+    w_free_target = 1.0 - len(capped) * cap
+    if not free or w_free_target <= 1e-15:
+        return _normalize(np.clip(w, 0.0, None))
+    if len(free) == 1:
+        w[free[0]] = w_free_target
+        return w
+
+    diag = np.maximum(np.diag(sigma), 1e-18)
+    free_arr = np.asarray(free, dtype=int)
+    b_f = b[free_arr]
+    diag_f = diag[free_arr]
+    sigma_ff = sigma[np.ix_(free_arr, free_arr)]
+    c_vec = (
+        sigma[np.ix_(free_arr, capped)] @ np.full(len(capped), cap, dtype=float)
+        if capped
+        else np.zeros(len(free), dtype=float)
+    )
+
+    def _run_ccd_for_lambda(lam: float, init: Optional[np.ndarray] = None) -> np.ndarray:
+        wf = (
+            init.copy()
+            if init is not None
+            else (1.0 / np.sqrt(diag_f)) * (w_free_target / np.sum(1.0 / np.sqrt(diag_f)))
+        )
+        for _ in range(max_iter):
+            wf_old = wf.copy()
+            for u in range(len(free)):
+                if b_f[u] <= 0.0:
+                    wf[u] = 0.0
+                    continue
+                a_u = float(sigma_ff[u] @ wf) - diag_f[u] * wf[u] + c_vec[u]
+                disc = a_u * a_u + 4.0 * diag_f[u] * lam * b_f[u]
+                wf[u] = (-a_u + np.sqrt(max(disc, 0.0))) / (2.0 * diag_f[u])
+            if np.max(np.abs(wf - wf_old)) < tol * max(1.0, float(np.max(wf))):
+                break
+        return wf
+
+    if not capped:
+        wf = _run_ccd_for_lambda(1.0)
+        wf = _normalize(np.clip(wf, 0.0, None))
+        w[free_arr] = wf
+        return w
+
+    # capped 非空时, S(λ) = sum(wf(λ)) 严格单调递增: 寻找 λ 使 S(λ) == w_free_target
+    # 先估计初始 λ
+    lam = max(float(w_free_target * w_free_target * np.mean(diag_f)), 1e-12)
+    wf = _run_ccd_for_lambda(lam)
+    s_cur = float(wf.sum())
+    if abs(s_cur - w_free_target) > tol * w_free_target:
+        # 指数步进定界 [lo, hi]
+        lo = hi = lam
+        if s_cur < w_free_target:
+            for _ in range(40):
+                hi = hi * 4.0
+                wf = _run_ccd_for_lambda(hi, wf)
+                if float(wf.sum()) >= w_free_target:
+                    break
+                lo = hi
+        else:
+            for _ in range(40):
+                lo = lo * 0.25
+                wf = _run_ccd_for_lambda(lo, wf)
+                if float(wf.sum()) <= w_free_target:
+                    break
+                hi = lo
+        # 二分收敛到精确预算和
+        for _ in range(45):
+            mid = np.sqrt(lo * hi) if lo > 0 else 0.5 * (lo + hi)
+            wf = _run_ccd_for_lambda(mid, wf)
+            s_mid = float(wf.sum())
+            if abs(s_mid - w_free_target) <= 1e-11 * w_free_target:
+                break
+            if s_mid < w_free_target:
+                lo = mid
+            else:
+                hi = mid
+
+    w[free_arr] = np.clip(wf, 0.0, None)
+    return w
+
+
 def risk_budget_ccd(
     cov: np.ndarray,
     budgets: np.ndarray,
@@ -172,47 +311,51 @@ def risk_budget_ccd(
     max_iter: int = 500,
     tol: float = 1e-10,
 ) -> np.ndarray:
-    """风险贡献按 budgets 比例分配(长仓)。
+    """风险贡献按 budgets 比例分配(长仓, 支持盒约束 w_i <= max_weight 的活动集 CCD)。
 
-    求解 min 0.5 wᵀΣw - Σ b_i ln(w_i), w>0; 其稳定点处各资产风险贡献 ∝ b_i。
-    坐标更新(闭式): w_i = (-a_i + sqrt(a_i² + 4 σ_ii b_i)) / (2 σ_ii),
-    其中 a_i = Σ_{j≠i} σ_ij w_j。迭代收敛后归一化。
+    求解 min 0.5 wᵀΣw - Σ b_i ln(w_i), w>0, Σw=1, w_i <= max_weight;
+    对未触顶资产精确满足 RC_j / b_j = const（非后验粗暴裁剪）。
     """
-    n = cov.shape[0]
-    if n == 1:
-        return np.array([1.0])
-
-    b = np.asarray(budgets, dtype=float)
-    b_sum = b.sum()
-    b = b / b_sum if b_sum > 0 else np.ones(n) / n
-
     sigma = np.asarray(cov, dtype=float)
-    diag = np.diag(sigma).copy()
-    diag[diag < 1e-18] = 1e-18  # 防零方差
+    n = sigma.shape[0]
+    if sigma.shape != (n, n) or not np.isfinite(sigma).all():
+        raise ValueError("风险预算协方差必须是有限的方阵")
+    b = np.asarray(budgets, dtype=float)
+    if b.shape != (n,) or not np.isfinite(b).all() or (b < 0).any() or not 0 < b.sum() < np.inf:
+        raise ValueError("风险预算须与资产一一对应、非负、有限且合计大于零")
+    b = b / b.sum()
+    free = np.flatnonzero(b > 0).tolist()
+    cap = weight_cap(len(free), max_weight)
+    if len(free) == 1:
+        return b
+    if np.any(np.diag(sigma) <= 0):
+        sigma = _regularize_cov(sigma)
 
-    inv_vol = 1.0 / np.sqrt(diag)
-    w = inv_vol / inv_vol.sum()  # 逆波动率初值
-
-    for _ in range(max_iter):
-        w_old = w.copy()
-        for i in range(n):
-            a_i = float(sigma[i] @ w) - diag[i] * w[i]  # Σ_{j≠i} σ_ij w_j
-            w[i] = (-a_i + np.sqrt(a_i * a_i + 4.0 * diag[i] * b[i])) / (2.0 * diag[i])
-        # 目标按比例不变, 用相对变化判敛
-        if np.max(np.abs(w - w_old)) < tol * max(1.0, float(np.max(w))):
+    capped: list[int] = []
+    for _ in range(len(free)):
+        w = _solve_free_ccd(sigma, b, free, capped, cap, max_iter, tol)
+        violators = [j for j in free if w[j] > cap + 1e-9]
+        if not violators:
             break
+        # 将超限最严重的资产固定在上限 cap, 剩余自由资产重求精确风险平价
+        worst = max(violators, key=lambda j: w[j])
+        capped.append(worst)
+        free.remove(worst)
 
-    w = _normalize(np.clip(w, 0.0, None))
-    if max_weight is not None:
-        w = _apply_max_weight(pd.Series(w), max_weight).values
-    return w
+    if not np.isfinite(w).all() or abs(w.sum() - 1) > 1e-7 or w.max() > cap + 1e-8:
+        raise ValueError("风险预算求解未收敛，未满足权重约束")
+    # 触顶资产的风险贡献由约束决定，剩余资产仍须按正预算比例分配风险。
+    rc = (w * (sigma @ w))[free]
+    if len(free) > 1 and (
+        rc.sum() <= 0 or np.max(np.abs(rc / rc.sum() - b[free] / b[free].sum())) > 1e-6
+    ):
+        raise ValueError("风险预算求解未收敛，风险贡献残差过大")
+    return _normalize(w)
 
 
 def risk_parity_weights(cov: np.ndarray, max_weight: Optional[float] = None) -> np.ndarray:
     """等风险贡献(ERC) = 等预算风险预算。"""
     n = cov.shape[0]
-    if n == 1:
-        return np.array([1.0])
     return risk_budget_ccd(cov, np.ones(n), max_weight)
 
 
@@ -242,6 +385,7 @@ def max_ratio_weights(
     x0 给定时仅做单次热启动求解(逐日回测相邻解几乎不变, 收敛极快)。
     """
     n = returns.shape[1]
+    weight_cap(n, max_weight)
     if n == 1:
         return np.array([1.0])
     mean_v = returns.mean().values if mean is None else np.asarray(mean, dtype=float)
@@ -276,9 +420,9 @@ def max_ratio_weights(
             res = _solve(obj, n, max_weight, extra_x0=[inv_vol / inv_vol.sum()])
     else:
         res = _solve(obj, n, max_weight, extra_x0=[inv_vol / inv_vol.sum()])
-    # SLSQP 不收敛(res.x 含 NaN)或失败时, 回退到 inv_vol(等风险近似), 避免权重 NaN 污染回测。
-    w = res.x if (res is not None and np.all(np.isfinite(res.x))) else (inv_vol / inv_vol.sum())
-    return _normalize(np.clip(w, 0, None))
+    if res is None:
+        raise ValueError(f"最大 {ratio} 求解未收敛")
+    return _normalize(np.clip(res.x, 0, None))
 
 
 # ---------------------------------------------------------------------
@@ -301,7 +445,7 @@ def _apply_max_weight(w: pd.Series, max_weight: Optional[float]) -> pd.Series:
     n = len(w)
     eff_cap = max(float(max_weight), 1.0 / n)
     w = w.copy()
-    for _ in range(100):
+    for _ in range(n):
         over = w[w > eff_cap]
         if over.empty:
             break
@@ -310,7 +454,10 @@ def _apply_max_weight(w: pd.Series, max_weight: Optional[float]) -> pd.Series:
         room = w[w < eff_cap]
         if room.empty:
             break
-        w[room.index] += excess * room / room.sum()
+        if room.sum() > 0:
+            w[room.index] += excess * room / room.sum()
+        else:
+            w[room.index] += excess / len(room)
     return _series_normalize(w)
 
 
@@ -366,12 +513,20 @@ def optimize(
     assets = list(returns.columns)
     if not assets:
         raise ValueError("空收益矩阵, 无法优化")
+    if max_weight is not None and 0 < max_weight * len(assets) < 1 - 1e-12:
+        # 旧四象限配置允许动态资产池，保留最小可行上限并显式告知调用者。
+        warnings.warn("四象限可用资产不足，权重上限按 1/可用资产数计算", RuntimeWarning, stacklevel=2)
+        max_weight = 1.0 / len(assets)
+    weight_cap(len(assets), max_weight)
     rf_daily = risk_free / trading_days
 
     if len(assets) == 1:
         return pd.Series([1.0], index=assets), None
 
-    cov_m = _regularize_cov(returns.cov().values if cov is None else np.asarray(cov, dtype=float))
+    cov_m = _regularize_cov(
+        returns.cov().values if cov is None else np.asarray(cov, dtype=float),
+        n_obs=len(returns),
+    )
     mean_v = _regularize_mean(returns.mean().values if mean is None else np.asarray(mean, dtype=float), rf_daily=rf_daily)
     idx = {a: i for i, a in enumerate(assets)}
 
@@ -392,7 +547,10 @@ def optimize(
     elif method == "sharpe_sq_risk_budget":
         sr = _asset_ratio(returns, ratio, rf_daily)
         budgets = np.clip(sr.values, 0, None) ** 2
-        if budgets.sum() <= 1e-12:
+        if budgets.sum() <= 1e-12 or (
+            max_weight is not None and np.count_nonzero(budgets) * max_weight < 1 - 1e-12
+        ):
+            # 这里是自动生成的比率预算，缺少可行的正比率集合时使用 ERC。
             budgets = np.ones(len(assets))
         w = pd.Series(risk_budget_ccd(cov_m, budgets, max_weight), index=assets)
 
@@ -415,7 +573,7 @@ def optimize(
                 sub = returns[q_assets]
                 v = pd.Series(
                     max_ratio_weights(
-                        sub, ratio, rf_daily, max_weight,
+                        sub, ratio, rf_daily, None,
                         cov=sub_cov, mean=sub_mean, x0=_x0_subarray(x0, q_assets),
                     ),
                     index=q_assets,

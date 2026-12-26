@@ -23,6 +23,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from . import auth, db, repositories as repo
 from .quant.basket import (
     DEFAULT_FEE_RATE,
+    DEFAULT_RISK_FREE,
     DEFAULT_SLIPPAGE_RATE,
     DEFAULT_STAMP_DUTY_RATE,
     METHODS,
@@ -176,7 +177,8 @@ def build_latest_result(
     method: str,
     lookback_days: int,
     rebalance_band: float = 0.05,
-    risk_free: float = 0.0,
+    risk_free: Optional[float] = None,
+    max_weight: Optional[float] = None,
     risk_budget: Optional[dict] = None,
     start: Optional[date] = None,
     end: Optional[date] = None,
@@ -204,14 +206,16 @@ def build_latest_result(
     except (TypeError, ValueError):
         lookback = 156
     lookback = max(2, lookback)
+    rf = float(DEFAULT_RISK_FREE if risk_free is None else risk_free)
     result = run_basket_backtest(
         frame,
         method=method,
         lookback=lookback,
         min_window=min(int(min_window), lookback),
         rebalance_band=float(rebalance_band),
-        risk_free=float(risk_free),
-        risk_budget=risk_budget or None,
+        risk_free=rf,
+        max_weight=max_weight,
+        risk_budget=risk_budget,
         trading_days=int(trading_days),
         fee_rate=float(fee_rate),
         slippage_rate=float(slippage_rate),
@@ -238,7 +242,8 @@ def build_latest_result(
             "method": method,
             "lookback_days": lookback,
             "rebalance_band": float(rebalance_band),
-            "risk_free": float(risk_free),
+            "risk_free": rf,
+            "max_weight": max_weight,
             "start": start.isoformat() if start is not None else None,
             "end": end.isoformat() if end is not None else None,
             "asset_hash": _asset_hash(frame.columns),
@@ -248,7 +253,7 @@ def build_latest_result(
         "effective_start": _iso_date(result.effective_start),
         "lookback_days": lookback,
         "rebalance_band": float(rebalance_band),
-        "risk_free": float(risk_free),
+        "risk_free": rf,
         "n_obs": int(result.n_obs),
         "trading_days": int(trading_days),
         "annualized_return": float(result.metrics["annualized_return"]),
@@ -261,6 +266,14 @@ def build_latest_result(
         "turnover_total": float(result.total_turnover),
         "rebalance_count": len(result.rebalances),
         "fees": dict(result.fees),
+        "metrics": result.metrics,
+        "equal_weight_metrics": result.equal_weight_metrics,
+        "buy_hold_metrics": result.buy_hold_metrics,
+        "attribution_summary": result.attribution_summary,
+        "buy_hold_nav": [
+            {"trade_date": _iso_date(index), "nav": float(value)}
+            for index, value in result.buy_hold_nav.items()
+        ],
         "assets": [{"symbol": symbol, "source": source} for symbol, source in pairs],
         "weights": weights,
         "nav": nav_rows,
@@ -293,6 +306,11 @@ def register_routes(app: FastAPI) -> None:
 
         with db.get_conn() as conn:
             panel = _load_panel(conn, pairs)
+            rf = (
+                float(payload.risk_free)
+                if payload.risk_free is not None
+                else repo.get_default_risk_free_rate(conn)
+            )
         panel = _slice_panel(panel, payload.end)
         if panel.empty:
             raise HTTPException(400, "所选区间无清洗行情数据")
@@ -318,14 +336,15 @@ def register_routes(app: FastAPI) -> None:
                 window,
                 payload.method,
                 lookback=len(window),
-                risk_free=payload.risk_free,
+                risk_free=rf,
+                max_weight=payload.max_weight,
                 risk_budget=payload.risk_budget,
                 trading_days=trading_days,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         diagnostics = summarize_returns(
-            window, weights, risk_free=payload.risk_free, trading_days=trading_days
+            window, weights, risk_free=rf, trading_days=trading_days
         )
 
         body = {
@@ -364,6 +383,11 @@ def register_routes(app: FastAPI) -> None:
 
         with db.get_conn() as conn:
             panel = _load_panel(conn, pairs)
+            rf = (
+                float(payload.risk_free)
+                if payload.risk_free is not None
+                else repo.get_default_risk_free_rate(conn)
+            )
         panel = _slice_panel(panel, payload.end)
         if panel.empty:
             raise HTTPException(400, "所选区间无清洗行情数据")
@@ -375,7 +399,8 @@ def register_routes(app: FastAPI) -> None:
                 lookback=payload.lookback_days,
                 min_window=min(default_min_window, payload.lookback_days),
                 rebalance_band=payload.rebalance_band,
-                risk_free=payload.risk_free,
+                risk_free=rf,
+                max_weight=payload.max_weight,
                 risk_budget=payload.risk_budget,
                 trading_days=trading_days,
                 fee_rate=payload.fee_rate,
@@ -460,6 +485,12 @@ def register_routes(app: FastAPI) -> None:
             "nav": nav_rows,
             "equal_weight_nav": eq_nav_rows,
             "equal_weight_metrics": result.equal_weight_metrics,
+            "buy_hold_nav": [
+                {"trade_date": _iso_date(index), "nav": float(value)}
+                for index, value in result.buy_hold_nav.items()
+            ],
+            "buy_hold_metrics": result.buy_hold_metrics,
+            "attribution_summary": result.attribution_summary,
             "rebalance_events": rebalance_events,
             "annualized_return": float(result.metrics["annualized_return"]),
             "annualized_vol": float(result.metrics["annualized_vol"]),

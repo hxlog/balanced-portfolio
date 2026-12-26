@@ -71,8 +71,11 @@ export interface IndexQuoteRow {
   market?: string | null;
   has_etf: boolean;
   has_valuation: boolean;
-  /** 行情/估值的共同截止交易日。 */
+  /** 估值与行情可能在不同交易日更新。 */
   trade_date: string;
+  price_trade_date?: string | null;
+  pe_percentile_3y?: number | null;
+  pb_percentile_3y?: number | null;
   /** 收盘点位。 */
   close: number | null;
   /** 当日涨跌幅（百分数点）。 */
@@ -139,6 +142,7 @@ export interface IndexQuoteRow {
 export interface HistoryPoint {
   trade_date: string;
   value: number;
+  close?: number | null;
 }
 
 /** 单指标单窗口的估值历史 + 区间统计。 */
@@ -148,7 +152,10 @@ export interface ValuationHistory {
   window: PercentileWindow;
   series: HistoryPoint[];
   stats: PercentileStats | null;
+  truncated?: boolean;
 }
+
+export type BandHistories = Partial<Record<ValuationMetric, ValuationHistory>>;
 
 /** 首页代表性宽基估值卡（真实历史分位）。 */
 export interface BroadProxyCard {
@@ -227,26 +234,35 @@ export interface ValuationDetail {
 }
 
 
-/** 市场估值指数 MVI（0=极度低估 / 100=极度高估）。 */
+/** 已核准的日频分数。估值分高代表贵，风险分高代表风险高，MVI 高代表机会较强。 */
 export interface MviLatest {
   as_of: string;
+  method_version: string;
   mvi: number;
-  cheap_score: number | null;
+  valuation_score: number | null;
   risk_score: number | null;
-  zone: string;
-  factors: Record<string, number> | null;
-  weights: Record<string, number> | null;
-  contributions: Record<string, number> | null;
-  risk_factors: Record<string, number | null> | null;
+  regime: string;
 }
 
 export interface MviPoint {
   as_of: string;
   mvi: number | null;
   risk: number | null;
+  valuation_score?: number | null;
+  method_version?: string;
 }
 
 export interface MviInfo {
-  latest: MviLatest | null;
+  latest: MviLatest;
   history: MviPoint[];
+  validation: {
+    passed: true;
+    method_version: string;
+    benchmark: string;
+    horizon_days: number;
+    rank_ic: number;
+    icir: number;
+    n: number;
+    as_of: string;
+  };
 }

@@ -103,6 +103,20 @@ def test_build_hfq_requires_factors() -> None:
         build_hfq_from_bfq([_bfq()], [])
 
 
+def test_hfq_omits_days_without_an_effective_factor() -> None:
+    bars = [_bfq(trade_date=date(2026, 11, 19)), _bfq()]
+    factors = [(date(2026, 11, 20), 2.0), (date(2026, 11, 23), 7.0)]
+    assert [(r.trade_date, r.close) for r in build_hfq_from_bfq(bars, factors)] == [
+        (date(2026, 11, 20), 86.0),
+    ]
+
+
+@pytest.mark.parametrize("invalid", [0.0, -1.0, float("nan"), float("inf"), 1.1])
+def test_hfq_rejects_invalid_or_conflicting_factor(invalid: float) -> None:
+    with pytest.raises(SourceParseError):
+        build_hfq_from_bfq([_bfq()], [(date(2020, 1, 1), 1.0), (date(2020, 1, 1), invalid)])
+
+
 class FakeAk:
     def __init__(self, df: pd.DataFrame | None = None, *, error: Exception | None = None) -> None:
         self.df = df

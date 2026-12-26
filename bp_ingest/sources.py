@@ -1,7 +1,7 @@
-"""akshare 数据源适配器注册表。
+"""多源直连行情适配器注册表 (Zero-akshare)。
 
-每个 source 对应一个 akshare 抓取函数, 负责:
-  - 用 config 中存的原生 symbol 调用接口
+每个 source 对应一个直连多源抓取函数, 负责:
+  - 用 config 中存的原生 symbol 调用直连 HTTP 接口 (东财/腾讯/新浪/中证/国证/中债/Yahoo)
   - 把返回列归一化为标准 schema
 标准 schema 列(归一化后的 DataFrame):
   trade_date(date), open, high, low, close, volume, amount, turnover_rate, pct_change
@@ -11,11 +11,12 @@
 from __future__ import annotations
 
 import logging
+import re
+from bisect import bisect_right
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, NoReturn, Optional
 
-import akshare as ak
 import pandas as pd
 import requests
 import yfinance as yf
@@ -184,15 +185,16 @@ _CN_INDEX_SECID_STATIC: dict[str, str] = {
 def _static_cn_index_secid(symbol: str) -> Optional[str]:
     """按代码形态推断 EM secid, 避免前缀探测误命中深市个股(0.000xxx)。
 
-    约定: 1=上证指数, 0=深证指数, 90=中证 CSI, 2=国证等。
+    约定: 1=上证指数, 0=深证指数, 2=中证 CSI (930/931/932/950/H30) & 国证 980xxx。
+    注意: 930/931/932/H30 必须映射为 2.{s} (绝不可映射为 90.{s} 东财概念板块)。
     """
     s = symbol.strip().upper()
     if s in _CN_INDEX_SECID_STATIC:
         return _CN_INDEX_SECID_STATIC[s]
     if s.startswith("399"):
         return f"0.{s}"
-    if s.startswith(("930", "931", "932")) or s.startswith("H30"):
-        return f"90.{s}"
+    if s.startswith(("930", "931", "932", "950")) or s.startswith("H3"):
+        return f"2.{s}"
     if s.startswith("98"):  # 国证 980xxx
         return f"2.{s}"
     if s.startswith(("000", "001")):
@@ -203,8 +205,8 @@ def _static_cn_index_secid(symbol: str) -> Optional[str]:
 def _resolve_cn_index_secid(symbol: str) -> Optional[str]:
     """解析 cn_index_em 的 secid。
 
-    顺序: 进程缓存 → 静态规则 → EM 代码映射表(掐断则跳过) → 前缀探测。
-    前缀探测遇连接级错误立即上抛(触发 sina 降级); 全部空响应则返回 None。
+    顺序: 进程缓存 → 静态规则 → 前缀探测。
+    前缀探测遇连接级错误立即上抛(触发 sina/csindex 降级); 全部空响应则返回 None。
     """
     cached = _INDEX_SECID_CACHE.get(symbol)
     if cached:
@@ -215,18 +217,8 @@ def _resolve_cn_index_secid(symbol: str) -> Optional[str]:
         _INDEX_SECID_CACHE[symbol] = static
         return static
 
-    # best-effort 代码映射表(掐断则跳过)
-    try:
-        cm = ak.index_code_id_map_em()
-        if symbol in cm:
-            secid = f"{cm[symbol]}.{symbol}"
-            _INDEX_SECID_CACHE[symbol] = secid
-            return secid
-    except Exception:  # noqa: BLE001
-        pass
-
-    # 前缀探测(静态未覆盖的冷门代码); 含 90(CSI)。不优先试 0, 降低 000xxx 误命中个股风险。
-    for pre in ("1", "90", "2", "47", "0"):
+    # 前缀探测(静态未覆盖的冷门代码); 不试 90(板块)且不优先试 0(深市个股)。
+    for pre in ("1", "2", "0"):
         cand = f"{pre}.{symbol}"
         try:
             kl = _push2his_klines(
@@ -245,16 +237,11 @@ def _resolve_cn_index_secid(symbol: str) -> Optional[str]:
 
 
 def _fetch_cn_index_em(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """直连 push2his 拉 A 股/中证指数 K 线。
-
-    绕过 akshare index_zh_a_hist 内部依赖的被掐断 clist 端点(index_code_id_map_em),
-    secid 由 _resolve_cn_index_secid 解析(静态规则 + 映射表 + 前缀探测)。
-    连接掐断 / secid 无法解析时抛 ConnectionError → fetch_with_fallback 降级 cn_index_sina。
-    """
+    """直连 push2his 拉 A 股/中证指数 K 线。"""
     secid = _resolve_cn_index_secid(symbol)
     if secid is None:
         logger.warning(
-            "cn_index_em: 无法解析 %s 的 secid(代码映射表掐断且前缀探测无命中), 触发 sina 降级",
+            "cn_index_em: 无法解析 %s 的 secid(前缀探测无命中), 触发 sina 降级",
             symbol,
         )
         _raise_em_conn(f"cn_index_em: cannot resolve secid for {symbol}")
@@ -272,9 +259,7 @@ def _fetch_cn_index_em(symbol: str, start: date, end: date, extra: dict) -> pd.D
 
 
 def _cn_index_prefix(symbol: str) -> str:
-    """A 股指数代码自动加市场前缀(sh/sz), 兼容已带前缀。
-    stock_zh_index_daily / _tx / _em 要求 sh000300 / sz399552 形式; 管理员只输 000510 时补前缀。
-    """
+    """A 股指数代码自动加市场前缀(sh/sz), 兼容已带前缀。"""
     s = symbol.strip()
     h = s.lower()
     if h.startswith(("sh", "sz", "csi", "bj")):
@@ -286,40 +271,145 @@ def _cn_index_prefix(symbol: str) -> str:
     return s
 
 
-def _fetch_cn_index_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    try:
-        raw = ak.stock_zh_index_daily(symbol=_cn_index_prefix(symbol))  # 全量
-    except Exception:  # noqa: BLE001 - 空响应/不支持时 akshare 抛 KeyError: 'date', 降级空表
-        return pd.DataFrame(columns=STANDARD_COLUMNS)
-    return _finalize(_rename(raw, {"date": "trade_date"}), start, end)
+_SINA_CN_KLINE_URL = (
+    "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+    "CN_MarketData.getKLineData"
+)
 
 
-def _fetch_cn_index_tx(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    sym = _cn_index_prefix(symbol)
-    # 腾讯/新浪对 930xxx 等中证系小众指数无等价代码, akshare 内部在「无数据/非法 symbol」时
-    # 会抛 `list indices must be integers or slices, not str`(把 data 当 dict 取 [symbol]);
-    # 这里兜底返回空表, 让降级链静默跳过, 而非把噪声当 WARNING 打出来。
-    try:
-        raw = ak.stock_zh_index_daily_tx(
-            symbol=sym, start_date=_fmt(start), end_date=_fmt(end)
-        )
-    except Exception:  # noqa: BLE001 - 非法/缺失 symbol, 视为无数据
+def _fetch_sina_cn_kline(symbol: str, start: date, end: date, *, datalen: int = 4000) -> pd.DataFrame:
+    """直连新浪 CN_MarketData.getKLineData 拉取日 K 原始价 (指数 / ETF / A股通用)。"""
+    r = requests.get(
+        _SINA_CN_KLINE_URL,
+        params={"symbol": symbol, "scale": "240", "ma": "no", "datalen": str(datalen)},
+        headers={"Referer": "https://finance.sina.com.cn/"},
+        timeout=20,
+    )
+    r.raise_for_status()
+    payload = r.json()
+    if not isinstance(payload, list) or not payload:
         return pd.DataFrame(columns=STANDARD_COLUMNS)
-    if raw is None or raw.empty:
-        return pd.DataFrame(columns=STANDARD_COLUMNS)
-    # tx 返回 date,open,close,high,low,amount(单位手) -> 作为 volume
-    df = _rename(raw, {"date": "trade_date", "amount": "volume"})
+    df = pd.DataFrame(payload)
+    df = _rename(df, {"day": "trade_date"})
     return _finalize(df, start, end)
 
 
-def _fetch_cn_index_em_px(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    try:
-        raw = ak.stock_zh_index_daily_em(
-            symbol=_cn_index_prefix(symbol), start_date=_fmt(start), end_date=_fmt(end)
-        )
-    except Exception:  # noqa: BLE001
+def _fetch_cn_index_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
+    prefixed = _cn_index_prefix(symbol)
+    if prefixed.lower().startswith(("930", "931", "932", "950", "h3", "98")):
         return pd.DataFrame(columns=STANDARD_COLUMNS)
-    return _finalize(_rename(raw, {"date": "trade_date"}), start, end)
+    try:
+        needed = min(4000, max(120, (end - start).days + 30))
+        return _fetch_sina_cn_kline(prefixed, start, end, datalen=needed)
+    except Exception as exc:  # noqa: BLE001
+        if _is_conn_error(exc):
+            raise
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+
+
+def _fetch_cn_index_tx(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
+    s = symbol.strip().upper()
+    if s.startswith(("930", "931", "932", "950", "H3", "98")):
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    return _fetch_tx_kline(_cn_index_prefix(symbol), start, end, "")
+
+
+def _fetch_cn_index_em_px(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
+    return _fetch_cn_index_em(symbol, start, end, extra)
+
+
+def _fetch_csindex_perf(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
+    """直连中证指数官网 index-perf + OSS perf.xls 兜底。"""
+    s = symbol.strip().upper()
+    headers = {"Referer": "https://www.csindex.com.cn/", "Accept": "application/json, text/plain, */*"}
+    try:
+        r = requests.get(
+            "https://www.csindex.com.cn/csindex-home/perf/index-perf",
+            params={"indexCode": s, "startDate": _fmt(start), "endDate": _fmt(end)},
+            headers=headers,
+            timeout=20,
+        )
+        r.raise_for_status()
+        items = (r.json() or {}).get("data") or []
+        if items:
+            df = pd.DataFrame(items)
+            df = _rename(
+                df,
+                {
+                    "tradeDate": "trade_date",
+                    "tradingVol": "volume",
+                    "tradingValue": "amount",
+                    "changePct": "pct_change",
+                },
+            )
+            return _finalize(df, start, end)
+    except Exception as exc:  # noqa: BLE001
+        if _is_conn_error(exc):
+            logger.debug("csindex_perf JSON 连接失败 %s: %s", s, exc)
+    # 兜底 OSS perf.xls (滚动 ~24 交易日)
+    try:
+        import io  # noqa: PLC0415
+
+        url = (
+            "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/"
+            f"autofile/perf/{s}perf.xls"
+        )
+        r = requests.get(url, headers=headers, timeout=20)
+        if r.status_code == 200 and len(r.content) > 500:
+            raw = pd.read_excel(io.BytesIO(r.content))
+            col_map: dict[str, str] = {}
+            for col in raw.columns:
+                c = str(col)
+                if "日期" in c:
+                    col_map[col] = "trade_date"
+                elif "开盘" in c:
+                    col_map[col] = "open"
+                elif "最高" in c:
+                    col_map[col] = "high"
+                elif "最低" in c:
+                    col_map[col] = "low"
+                elif "收盘" in c:
+                    col_map[col] = "close"
+                elif "涨跌幅" in c:
+                    col_map[col] = "pct_change"
+                elif "成交量" in c:
+                    col_map[col] = "volume"
+                elif "成交金额" in c:
+                    col_map[col] = "amount"
+            return _finalize(_rename(raw, col_map), start, end)
+    except Exception:  # noqa: BLE001
+        pass
+    return pd.DataFrame(columns=STANDARD_COLUMNS)
+
+
+def _fetch_cni_index(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
+    """直连国证指数官网历史日线 (CNI / 98xxxx)。"""
+    r = requests.get(
+        "http://hq.cnindex.com.cn/market/market/getIndexDailyDataWithDataFormat",
+        params={
+            "indexCode": symbol.strip().upper(),
+            "startDate": start.isoformat(),
+            "endDate": end.isoformat(),
+            "frequency": "day",
+        },
+        timeout=25,
+    )
+    r.raise_for_status()
+    rows = ((r.json().get("data") or {}).get("data")) or []
+    if not rows:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    records = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        records.append({
+            "trade_date": str(row[0])[:10],
+            "high": row[2],
+            "open": row[3],
+            "low": row[4],
+            "close": row[5],
+        })
+    return _finalize(pd.DataFrame(records), start, end)
 
 
 _HK_SECID_CACHE: dict[str, str] = {}
@@ -329,26 +419,10 @@ _HK_INDEX_KLINE_COLS = ["date", "open", "latest", "high", "low"] + [f"_c{i}" for
 
 
 def _resolve_hk_index_secid(symbol: str) -> Optional[str]:
-    """解析 hk_index_em 的 secid。
-
-    优先 EM 代码映射表(_symbol_code_dict, lru_cached, 调 stock_hk_index_spot_em; 掐断则跳过);
-    兜底按 [100, 124, 116] 前缀探测 push2his——100=HSAHP, 124=HSHCI/HSIII/HSISC。
-    连接级错误立即上抛以触发 sina 降级。
-    """
+    """解析 hk_index_em 的 secid (100/124/116 前缀探测 push2his)。"""
     cached = _HK_SECID_CACHE.get(symbol)
     if cached:
         return cached
-    # 1. best-effort 代码映射表(掐断则跳过)
-    try:
-        from akshare.index.index_stock_hk import _symbol_code_dict
-        d = _symbol_code_dict()
-        if symbol in d:
-            secid = f"{d[symbol]}.{symbol}"
-            _HK_SECID_CACHE[symbol] = secid
-            return secid
-    except Exception:  # noqa: BLE001
-        pass
-    # 2. 前缀探测 push2his(lmt=5 轻量)
     for pre in ("100", "124", "116"):
         cand = f"{pre}.{symbol}"
         try:
@@ -368,17 +442,10 @@ def _resolve_hk_index_secid(symbol: str) -> Optional[str]:
 
 
 def _fetch_hk_index_em(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """直连 push2his 拉港股指数 K 线。
-
-    绕过 akshare stock_hk_index_daily_em 内部依赖的被掐断 clist 端点(stock_hk_index_spot_em)。
-    连接掐断 / secid 无法解析时抛 ConnectionError → fetch_with_fallback 降级 hk_index_sina。
-    """
+    """直连 push2his 拉港股指数 K 线。"""
     secid = _resolve_hk_index_secid(symbol)
     if secid is None:
-        logger.warning(
-            "hk_index_em: 无法解析 %s 的 secid(代码映射表掐断且前缀探测无命中), 触发 sina 降级",
-            symbol,
-        )
+        logger.warning("hk_index_em: 无法解析 %s 的 secid, 触发降级", symbol)
         _raise_em_conn(f"hk_index_em: cannot resolve secid for {symbol}")
     kl = _push2his_klines(
         secid, ut="f057cbcbce2a86e2866ab8877db1d059",
@@ -395,34 +462,104 @@ def _fetch_hk_index_em(symbol: str, start: date, end: date, extra: dict) -> pd.D
 
 
 def _fetch_hk_index_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    try:
-        raw = ak.stock_hk_index_daily_sina(symbol=symbol)  # 全量
-    except Exception:  # noqa: BLE001
-        return pd.DataFrame(columns=STANDARD_COLUMNS)
-    return _finalize(_rename(raw, {"date": "trade_date"}), start, end)
+    """港股指数备源: 走腾讯 hk{symbol} 直连日 K。"""
+    return _fetch_hk_index_web(symbol, start, end, extra)
+
+
+_GLOBAL_EM_SECID: dict[str, str] = {
+    "标普500": "100.SPX",
+    "道琼斯": "100.DJIA",
+    "纳斯达克": "100.NDX",
+    "纳斯达克100": "100.NDX",
+    "日经225": "100.N225",
+    "德国DAX30": "100.GDAXI",
+    "法国CAC40": "100.FCHI",
+    "英国富时100": "100.FTSE",
+    "韩国KOSPI": "100.KS11",
+    "澳大利亚标普200": "100.AS51",
+    "巴西BOVESPA": "100.BVSP",
+    "印度孟买SENSEX": "100.SENSEX",
+    "俄罗斯RTS": "100.RTS",
+    "荷兰AEX": "100.AEX",
+}
+
+_GLOBAL_YAHOO_SYMBOL: dict[str, str] = {
+    "标普500": "^GSPC",
+    "道琼斯": "^DJI",
+    "纳斯达克": "^NDX",
+    "纳斯达克100": "^NDX",
+    "日经225": "^N225",
+    "德国DAX30": "^GDAXI",
+    "法国CAC40": "^FCHI",
+    "英国富时100": "^FTSE",
+    "韩国KOSPI": "^KS11",
+    "澳大利亚标普200": "^AXJO",
+    "巴西BOVESPA": "^BVSP",
+    "印度孟买SENSEX": "^BSESN",
+    "荷兰AEX": "^AEX",
+}
 
 
 def _fetch_global_index_em(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    raw = ak.index_global_hist_em(symbol=symbol)  # 全量, 中文列
-    df = _rename(
-        raw,
-        {"日期": "trade_date", "今开": "open", "最新价": "close", "最高": "high", "最低": "low"},
+    """直连 push2his 拉全球指数日 K (secid=100.*), 失败时可降级 Yahoo/Tencent。"""
+    secid = _GLOBAL_EM_SECID.get(symbol.strip())
+    if not secid:
+        secid = f"100.{symbol.strip().upper()}"
+    kl = _push2his_klines(
+        secid,
+        ut="fa5fd1943c7b386f172d6893dbfba10b",
+        fields2="f51,f52,f53,f54,f55,f56,f57,f58",
+        fqt="1",
+        beg=_fmt(start),
+        end=_fmt(end),
     )
+    if not kl:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    cols = ["trade_date", "open", "close", "high", "low", "volume", "amount", "pct_change"]
+    rows = [item.split(",") for item in kl]
+    rows = [r + [""] * (len(cols) - len(r)) for r in rows]
+    df = pd.DataFrame([r[: len(cols)] for r in rows], columns=cols)
     return _finalize(df, start, end)
 
 
 def _fetch_global_index_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    try:
-        raw = ak.index_global_hist_sina(symbol=symbol)  # 近1000条
-    except Exception:  # noqa: BLE001
-        return pd.DataFrame(columns=STANDARD_COLUMNS)
-    return _finalize(_rename(raw, {"date": "trade_date"}), start, end)
+    """全球指数备源: 优先腾讯美股指数 fqkline, 否则 Yahoo chart。"""
+    tx_map = {"标普500": "us.INX", "道琼斯": "us.DJI", "纳斯达克": "us.NDX", "纳斯达克100": "us.NDX"}
+    tx_sym = tx_map.get(symbol.strip())
+    if tx_sym:
+        df = _fetch_tx_kline(tx_sym, start, end, "")
+        if not df.empty:
+            return df
+    ysym = _GLOBAL_YAHOO_SYMBOL.get(symbol.strip(), symbol.strip())
+    return _fetch_crypto_yfinance(ysym, start, end, extra)
 
 
 def _fetch_cmdty_main_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """商品期货主力连续合约(新浪)。symbol 为合约代码, 如 M0/CU0/MA0。"""
-    raw = ak.futures_main_sina(symbol=symbol, start_date=_fmt(start), end_date=_fmt(end))
-    return _finalize(_rename(raw, _FUT_MAIN_MAP), start, end)
+    """商品期货主力连续合约(直连新浪 InnerFuturesNewService)。symbol 如 AU0/M0/CU0。"""
+    sym = symbol.strip().upper()
+    url = (
+        "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/"
+        f"var%20_{sym}=/InnerFuturesNewService.getDailyKLine"
+    )
+    r = requests.get(
+        url,
+        params={"symbol": sym},
+        headers={"Referer": "https://finance.sina.com.cn/"},
+        timeout=20,
+    )
+    r.raise_for_status()
+    text = r.text or ""
+    if "(" not in text or ")" not in text:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    import json  # noqa: PLC0415
+
+    body = text[text.index("(") + 1 : text.rindex(")")].strip()
+    payload = json.loads(body)
+    if not isinstance(payload, list) or not payload:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    df = pd.DataFrame(payload)
+    df = _rename(df, {"d": "trade_date", "o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
+    return _finalize(df, start, end)
 
 
 def _normalize_value_series(raw: pd.DataFrame) -> pd.DataFrame:
@@ -439,28 +576,92 @@ def _normalize_value_series(raw: pd.DataFrame) -> pd.DataFrame:
         None,
     )
     if value_col is None:
-        # 退而求其次: 取第一个非日期列
         value_col = next((c for c in df.columns if c != date_col), None)
     df = df.rename(columns={date_col: "trade_date", value_col: "close"})
     return df[["trade_date", "close"]]
 
 
+_CBOND_INDEX_IDS: dict[str, str] = {
+    "0-1Y": "8a8b2cef70bc61380170be069828032b",
+    "0-3Y": "61f69682dc3ec18fe9664ff59308314a",
+    "0-5Y": "0beafb51867009998c2f4932bf22ede3",
+    "0-10Y": "8a8b2cef7832f8920178350801470014",
+    "1-3Y": "cc1cfe89b0cbd0800420a0e037026407",
+    "1-5Y": "7c3110e5305f9301482517066427a554",
+    "1-10Y": "a5d90802e3259978a027267de651106d",
+    "3-5Y": "8a8b2ca04bf69582014c10b60f376c77",
+    "5Y": "8a8b2ca03a3feea1013a44b98fc533f5",
+    "7Y": "2c9081e50e8767dc010e87b6e26c0080",
+    "7-10Y": "8a8b2c8f5a492a01015a4ac986480043",
+    "10Y": "8a8b2ca04b666362014b723482bc4f49",
+    "30Y": "8a8b2cef77b239980177b485d20a6379",
+}
+_CBOND_IND_CODE: dict[str, str] = {"全价": "QJ", "净价": "JJ", "财富": "CF"}
+
+
 def _fetch_bond_csi_treasury(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    indicator = extra.get("indicator", "财富")
-    raw = ak.bond_treasury_index_cbond(indicator=indicator, period=symbol)
-    return _finalize(_normalize_value_series(raw), start, end)
+    """直连中债信息网 singleIndexQueryResult 获取中债国债总财富/全价/净价指数。"""
+    period = symbol.strip().upper()
+    index_id = _CBOND_INDEX_IDS.get(period)
+    if not index_id:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    ind = _CBOND_IND_CODE.get(str(extra.get("indicator", "财富")), "CF")
+    r = requests.post(
+        "https://yield.chinabond.com.cn/cbweb-mn/indices/singleIndexQueryResult",
+        params={
+            "indexid": index_id,
+            "qxlxt": "00",
+            "ltcslx": "",
+            "zslxt": ind,
+            "zslxt1": ind,
+            "lx": "1",
+            "locale": "zh_CN",
+        },
+        headers={"Referer": "https://yield.chinabond.com.cn/"},
+        timeout=25,
+    )
+    r.raise_for_status()
+    payload = r.json()
+    dqc_name = payload.get("dqcName") or {}
+    if not isinstance(dqc_name, dict) or not dqc_name:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    series_key = next((f"{ind}_{k}" for k in dqc_name if f"{ind}_{k}" in payload), None)
+    if not series_key:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    series_dict = payload.get(series_key) or {}
+    cn_tz = timezone(timedelta(hours=8))
+    records = []
+    for ms_str, val in series_dict.items():
+        try:
+            dt = datetime.fromtimestamp(int(ms_str) / 1000.0, tz=timezone.utc).astimezone(cn_tz).date()
+            records.append({"trade_date": dt, "close": float(val)})
+        except (TypeError, ValueError, OSError):
+            continue
+    return _finalize(pd.DataFrame(records), start, end)
 
 
 def _fetch_etf_em(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    adjust = extra.get("adjust", "hfq")
-    raw = ak.fund_etf_hist_em(
-        symbol=symbol,
-        period="daily",
-        start_date=_fmt(start),
-        end_date=_fmt(end),
-        adjust=adjust,
+    """直连东财 push2his 拉 ETF 日 K (bfq/qfq/hfq)。"""
+    adjust = str(extra.get("adjust", "hfq") or "hfq")
+    fqt = {"bfq": "0", "qfq": "1", "hfq": "2"}.get(adjust, "2")
+    s = symbol.strip()
+    secid = f"1.{s}" if s.startswith(("5", "6", "9")) else f"0.{s}"
+    kl = _push2his_klines(
+        secid,
+        ut="7eea3edcaed734bea9cbfc24409ed989",
+        fields2="f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+        fqt=fqt,
+        beg=_fmt(start),
+        end=_fmt(end),
     )
-    return _finalize(_rename(raw, _CN_OHLCV_MAP), start, end)
+    if not kl:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    rows = [item.split(",") for item in kl]
+    rows = [r + [""] * (len(_CN_INDEX_KLINE_COLS) - len(r)) for r in rows]
+    df = pd.DataFrame(rows, columns=_CN_INDEX_KLINE_COLS)
+    # 东财 ETF 成交量单位为手(100份), 统一转为份
+    df["成交量"] = pd.to_numeric(df["成交量"], errors="coerce") * 100
+    return _finalize(_rename(df, _CN_OHLCV_MAP), start, end)
 
 
 def _etf_sina_symbol(symbol: str) -> str:
@@ -476,9 +677,14 @@ def _etf_sina_symbol(symbol: str) -> str:
 
 
 def _fetch_etf_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """新浪 ETF 历史行情(全量), 列: date/open/high/low/close/volume。"""
-    raw = ak.fund_etf_hist_sina(symbol=_etf_sina_symbol(symbol))
-    return _finalize(_rename(raw, {"date": "trade_date"}), start, end)
+    """新浪 ETF 历史行情(不复权, 直连 CN_MarketData.getKLineData)。"""
+    try:
+        needed = min(4000, max(120, (end - start).days + 30))
+        return _fetch_sina_cn_kline(_etf_sina_symbol(symbol), start, end, datalen=needed)
+    except Exception as exc:  # noqa: BLE001
+        if _is_conn_error(exc):
+            raise
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
 
 
 # ---------------------------------------------------------------------
@@ -671,32 +877,40 @@ def _fetch_dxy_em(symbol: str, start: date, end: date, extra: dict) -> pd.DataFr
     return _finalize(df, start, end)
 
 
-def _fetch_gold_comex_em(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """akshare futures_foreign_hist 拉 COMEX 黄金(GC)日线。
+def _fetch_sina_global_futures(fut_symbol: str, start: date, end: date) -> pd.DataFrame:
+    """直连新浪 GlobalFuturesService.getGlobalFuturesDailyKLine 拉取外盘期货日线。"""
+    import json  # noqa: PLC0415
 
-    替代 yfinance GC=F。单资产源: symbol 参数忽略, akshare symbol 固定 "GC"。
-    akshare 全量返回(cols: date/open/high/low/close/volume/...), _finalize 按 [start,end] 过滤。
-    """
-    raw = ak.futures_foreign_hist(symbol="GC")
-    if raw is None or raw.empty:
+    url = (
+        "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/"
+        f"var%20_{fut_symbol}=/GlobalFuturesService.getGlobalFuturesDailyKLine"
+    )
+    r = requests.get(
+        url,
+        params={"symbol": fut_symbol},
+        headers={"Referer": "https://finance.sina.com.cn/"},
+        timeout=25,
+    )
+    r.raise_for_status()
+    text = r.text or ""
+    if "(" not in text or ")" not in text:
         return pd.DataFrame(columns=STANDARD_COLUMNS)
-    df = _rename(raw, {"date": "trade_date"})
-    return _finalize(df, start, end)
+    body = text[text.index("(") + 1 : text.rindex(")")].strip()
+    payload = json.loads(body)
+    if not isinstance(payload, list) or not payload:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    df = pd.DataFrame(payload)
+    return _finalize(_rename(df, {"date": "trade_date"}), start, end)
+
+
+def _fetch_gold_comex_em(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
+    """直连新浪 GlobalFuturesService 拉 COMEX 黄金(GC)日线 (零 akshare)。"""
+    return _fetch_sina_global_futures("GC", start, end)
 
 
 def _fetch_btc_cme_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """akshare futures_foreign_hist 拉 CME 比特币期货(BTC 主力)日线。
-
-    yfinance BTC-USD 的境内降级源(prod IP 被 Yahoo 429 时接管)。单资产源: symbol 参数
-    忽略, akshare symbol 固定 "BTC"。期货价与现货有基差但收益率高度相关, 经
-    AGGREGATE_CHAINS 重锚到现货口径后拼接(有重叠日用重叠收盘比值; 主源整段失败时用
-    库中锚点 anchor_close@anchor_date), 对下游清洗/相关性透明。
-    """
-    raw = ak.futures_foreign_hist(symbol="BTC")
-    if raw is None or raw.empty:
-        return pd.DataFrame(columns=STANDARD_COLUMNS)
-    df = _rename(raw, {"date": "trade_date"})
-    return _finalize(df, start, end)
+    """直连新浪 GlobalFuturesService 拉 CME 比特币期货(BTC)日线 (零 akshare)。"""
+    return _fetch_sina_global_futures("BTC", start, end)
 
 
 # ---------------------------------------------------------------------
@@ -787,51 +1001,76 @@ def _stock_prefix(symbol: str) -> str:
     return f"sz{s}"
 
 
+def _fetch_sina_adj_factors(sina_sym: str, kind: str) -> list[tuple[date, float]]:
+    """拉取新浪个股复权因子 JS (`hfq.js` / `qfq.js`)。"""
+    url = f"https://finance.sina.com.cn/realstock/company/{sina_sym}/{kind}.js"
+    r = requests.get(url, headers={"Referer": "https://finance.sina.com.cn/"}, timeout=20)
+    if r.status_code != 200 or not r.text:
+        return []
+    pairs = re.findall(r'\{"d":"(\d{4}-\d{2}-\d{2})",\s*"f":"([0-9.]+)"\}', r.text)
+    if not pairs:
+        pairs = re.findall(r'\["(\d{4}-\d{2}-\d{2})",\s*([0-9.]+)\]', r.text)
+    return sorted((date.fromisoformat(d), float(f)) for d, f in pairs)
+
+
+def _factor_for_day(factors: list[tuple[date, float]], day: date) -> float:
+    if not factors:
+        return 1.0
+    dates = [d for d, _ in factors]
+    idx = bisect_right(dates, day) - 1
+    return factors[0][1] if idx < 0 else factors[idx][1]
+
+
 def _fetch_stock_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """新浪个股日线; adjust 空/qfq/hfq, 由资产的 adjust_modes 逐口径抓取。"""
-    adjust = str(extra.get("adjust", "") or "")
-    if adjust == "bfq":
-        adjust = ""  # 新浪用空串表示不复权
+    """新浪个股日线 (直连 CN_MarketData + hfq/qfq 因子, 零 akshare); 支持 bfq/qfq/hfq。"""
+    adjust = str(extra.get("adjust", "bfq") or "bfq").lower()
+    sina_sym = _stock_prefix(symbol)
     try:
-        raw = ak.stock_zh_a_daily(
-            symbol=_stock_prefix(symbol),
-            start_date=_fmt(start),
-            end_date=_fmt(end),
-            adjust=adjust,
-        )
-    except Exception:  # noqa: BLE001 - 停牌/退市/参数异常按无数据
+        needed = min(4000, max(120, (date.today() - start).days + 30))
+        df = _fetch_sina_cn_kline(sina_sym, start, end, datalen=needed)
+    except Exception as exc:  # noqa: BLE001
+        if _is_conn_error(exc):
+            raise
         return pd.DataFrame(columns=STANDARD_COLUMNS)
-    if raw is None or raw.empty:
-        return pd.DataFrame(columns=STANDARD_COLUMNS)
-    df = _rename(raw, {"date": "trade_date", "turnover": "turnover_rate"})
-    return _finalize(df, start, end)
+    if df.empty or adjust in ("", "bfq"):
+        return df
+    if adjust not in ("qfq", "hfq"):
+        return df
+    factors = _fetch_sina_adj_factors(sina_sym, adjust)
+    if not factors:
+        return df
+    out = df.copy()
+    mults = [
+        _factor_for_day(factors, d) if adjust == "hfq" else (1.0 / (_factor_for_day(factors, d) or 1.0))
+        for d in out["trade_date"]
+    ]
+    for col in ("open", "high", "low", "close"):
+        out[col] = pd.to_numeric(out[col], errors="coerce") * pd.Series(mults, index=out.index)
+    return out
 
 
 def _fetch_stock_tx(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """腾讯个股日线(备源); 与新浪同口径可用收盘比值重锚(见 AGGREGATE_CHAINS 注释)。"""
+    """腾讯个股日线(备源); 支持 bfq/qfq/hfq。"""
     adjust = str(extra.get("adjust", "") or "")
     return _fetch_tx_kline(symbol, start, end, adjust)
 
 
 def _fetch_us_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """美股 ETF/指数日线（新浪源 stock_us_daily）——Yahoo 429 时的免费备源。
-
-    与 crypto_yfinance 同为美股原始价口径（未复权/未折算），可被 _align_fallback_to_base
-    用重叠日收盘比值重锚；symbol 直接使用美股代码（VOO/IEF/TLT/SGOV/VXUS/IAUM/GLD）。
-    """
-    import akshare as ak  # noqa: PLC0415 - 延迟导入（生产 import 成本高）
-
-    # 中文名资产（标普500 等）映射到新浪美股代码；其余按美股 ticker 原样使用。
-    us_symbol = {
-        "标普500": ".INX",
-        "纳斯达克": ".IXIC",
-        "道琼斯": ".DJI",
-    }.get(symbol.strip(), symbol.strip().upper())
-    df = ak.stock_us_daily(symbol=us_symbol)
-    if df is None or df.empty:
-        return pd.DataFrame(columns=STANDARD_COLUMNS)
-    df = _rename(df, {"date": "trade_date", "日期": "trade_date"})
-    return _finalize(df, start, end)
+    """美股 ETF/指数日线（腾讯 usfqkline / Yahoo 备源, 零 akshare）。"""
+    sym = symbol.strip()
+    tx_index_map = {"标普500": "us.INX", "纳斯达克": "us.NDX", "道琼斯": "us.DJI"}
+    if sym in tx_index_map:
+        df = _fetch_tx_kline(tx_index_map[sym], start, end, "")
+        if not df.empty:
+            return df
+    else:
+        # 腾讯美股 ETF/股票格式: usVOO.N / usGLD.N / usTLT.OQ
+        for suffix in (".N", ".OQ", ".AM", ""):
+            df = _fetch_tx_kline(f"us{sym.upper()}{suffix}", start, end, "")
+            if not df.empty:
+                return df
+    ysym = {"标普500": "^GSPC", "纳斯达克": "^NDX", "道琼斯": "^DJI"}.get(sym, sym.upper())
+    return _fetch_crypto_yfinance(ysym, start, end, extra)
 
 
 # ---------------------------------------------------------------------
@@ -859,6 +1098,12 @@ SOURCES: dict[str, SourceAdapter] = {
     ),
     "cn_index_em_px": SourceAdapter(
         "cn_index_em_px", "stock_zh_index_daily_em", True, True, False, _fetch_cn_index_em_px
+    ),
+    "csindex_perf": SourceAdapter(
+        "csindex_perf", "csindex_index_perf", True, True, True, _fetch_csindex_perf
+    ),
+    "cni_index": SourceAdapter(
+        "cni_index", "cni_index_daily", True, False, False, _fetch_cni_index
     ),
     "hk_index_em": SourceAdapter(
         "hk_index_em", "stock_hk_index_daily_em", False, False, False, _fetch_hk_index_em
@@ -943,8 +1188,8 @@ def get_adapter(source: str) -> SourceAdapter:
 # 汇率(fx_sina): **刻意不注册** — 新浪人民币汇率与中行牌价是不同口径(实测 USD 日变动
 # 相关 0.149), 不可按「同口径常数倍」重锚, 故汇率只有单一事实源, 无降级链。
 AGGREGATE_CHAINS: dict[str, list[str]] = {
-    "cn_index_em": ["cn_index_sina", "cn_index_tx", "index_tx"],
-    "cn_index_em_px": ["cn_index_tx", "index_tx"],
+    "cn_index_em": ["csindex_perf", "cn_index_sina", "cn_index_tx", "index_tx"],
+    "cn_index_em_px": ["csindex_perf", "cn_index_tx", "index_tx"],
     "hk_index_em": ["hk_index_sina", "hk_index_web"],
     "global_index_em": ["global_index_sina", "us_sina"],
     "etf_em": ["etf_tx"],
@@ -1153,34 +1398,5 @@ def classify_probe_error(exc: BaseException) -> str:
 
 
 def prewarm_em_code_maps() -> None:
-    """best-effort 预热 EM 代码映射表(index_code_id_map_em / HK _symbol_code_dict)。
-
-    这两个 clist 端点(80.push2 / push2 qt/clist)易被掐断; 一旦成功, @lru_cache 持有
-    整个进程生命周期, 之后 cn_index/hk_index 的 secid 解析即可命中缓存(000309/399709
-    及 HK 非 HSAHP 指数依赖此)。失败不阻断(自定义 fetch 走前缀探测兜底)。
-    """
-    import random as _random
-    import time as _time
-
-    tasks: list[tuple[str, Callable[[], object]]] = []
-    try:
-        tasks.append(("index_code_id_map_em", lambda: ak.index_code_id_map_em()))
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        from akshare.index.index_stock_hk import _symbol_code_dict
-        tasks.append(("hk_index_symbol_code_dict", lambda: _symbol_code_dict()))
-    except Exception:  # noqa: BLE001
-        pass
-
-    for label, fn in tasks:
-        for attempt in range(2):
-            try:
-                fn()
-                logger.info("预热 EM 代码映射表 %s 成功", label)
-                break
-            except Exception as exc:  # noqa: BLE001
-                if attempt == 0:
-                    _time.sleep(_random.uniform(10, 20))
-                else:
-                    logger.debug("预热 %s 失败(忽略, 走前缀探测): %s", label, type(exc).__name__)
+    """静态规则与前缀探测已全面替代 EM clist 映射表（零 akshare，保留兼容空实现）。"""
+    return None

@@ -811,3 +811,58 @@ def test_quotes_latest_endpoint_parses_and_rejects(monkeypatch):
     assert seen["on_date"] == date(2026, 9, 18)
     assert body["date"] == "2026-09-18"
     assert [qq and qq["symbol"] for qq in body["quotes"]] == ["510300", "000300"]
+
+
+def test_detect_status_does_not_mutate_spec_in_place(weekday_cal):
+    """_detect_status 不得原地修改传入 spec['already_ki']。"""
+    import pandas as pd
+    from bp_api.quant.otc.pricer import _detect_status, _rebased_series
+
+    idx = pd.date_range("2021-03-15", "2021-06-01", freq="B")
+    market = pd.Series([100.0 - i * 1.5 for i in range(len(idx))], index=idx)
+    rebased = _rebased_series(market, date(2021, 3, 15), 100.0)
+    spec = {
+        "product_type": "snowball",
+        "already_ki": False,
+        "ko_barrier_pct": 103.0,
+        "ki_barrier_pct": 75.0,
+        "lock_term_months": 0,
+    }
+    status, _, _, _, _ = _detect_status(
+        spec, weekday_cal, 100.0, date(2021, 3, 15), date(2022, 3, 15),
+        date(2021, 6, 1), rebased,
+    )
+    assert status == "knocked_in"
+    assert spec["already_ki"] is False
+
+
+def test_otc_schema_dual_clock_and_rebate_mode():
+    from bp_api.schemas_otc import OtcPriceIn
+
+    model = OtcPriceIn(
+        product_type="snowball",
+        underlying_symbol="000300",
+        start_date=date(2026, 1, 5),
+        maturity_date=date(2027, 1, 5),
+        s0=4000.0,
+        vol=0.2,
+        coupon_out=0.15,
+    )
+    assert model.coupon_day_count == "ACT365"
+    assert model.discount_day_count == "BUS252"
+    assert model.rebate_mode == "fixed"
+
+
+def test_repositories_otc_has_no_akshare_import():
+    import ast
+    import pathlib
+
+    src = (
+        pathlib.Path(__file__).resolve().parents[1] / "repositories_otc.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(alias.name != "akshare" and not alias.name.startswith("akshare.") for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module is None or not node.module.startswith("akshare")

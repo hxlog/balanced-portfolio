@@ -63,6 +63,7 @@ RANK_TEXT = (
 
 
 def test_em_secid_mapping() -> None:
+    assert em_secid("920001") == "0.920001"
     assert em_secid("600036") == "1.600036"
     assert em_secid("000001") == "0.000001"
     assert em_secid("510300") == "1.510300"
@@ -87,9 +88,13 @@ def test_parse_kline_payload() -> None:
     assert first.adjust == "hfq"
 
 
-def test_parse_kline_rejects_qfq() -> None:
-    with pytest.raises(ValueError, match="qfq 已停用"):
-        parse_kline_payload(KLINE_PAYLOAD, "600036", "qfq")
+def test_qfq_request_and_bounded_response() -> None:
+    channel = FakeChannel([FakeResponse(payload=KLINE_PAYLOAD)])
+    day = date(2026, 11, 23)
+    rows = fetch_kline(channel, "600036", "qfq", day, day)
+    assert channel.calls[0][1]["fqt"] == "1"
+    assert "f59" in channel.calls[0][1]["fields2"]
+    assert [(row.adjust, row.close) for row in rows] == [("qfq", 43.26)]
 
 
 def test_fetch_kline_requires_relay_channel() -> None:
@@ -146,6 +151,21 @@ def test_fetch_lsjz() -> None:
     assert rows[0].trade_date == date(2026, 11, 23)
     assert rows[0].nav == pytest.approx(1.234)
     assert rows[0].source == "em_lsjz"
+
+
+def test_lsjz_filters_window_and_keeps_only_disclosed_growth() -> None:
+    payload = {"Data": {"LSJZList": [
+        {"FSRQ": "2026-11-24", "DWJZ": "1.3", "JZZZL": "8.3"},
+        {"FSRQ": "2026-11-23", "DWJZ": "1.2", "JZZZL": "0.71", "FHSP": "每份分红0.10元"},
+        {"FSRQ": "2026-11-20", "DWJZ": "1.3", "JZZZL": "--", "FHSP": ""},
+    ]}}
+    channel = FakeChannel([FakeResponse(payload=payload)])
+    rows = fetch_lsjz(channel, "110011", start=date(2026, 11, 20), end=date(2026, 11, 23))
+    params = channel.calls[0][1]
+    assert (params["startDate"], params["endDate"]) == ("2026-11-20", "2026-11-23")
+    assert [(row.trade_date.day, row.growth_pct, row.distribution) for row in rows] == [
+        (23, 0.71, "每份分红0.10元"), (20, None, None),
+    ]
 
 
 def test_parse_lsjz_skips_bad_rows() -> None:

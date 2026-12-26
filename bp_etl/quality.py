@@ -6,11 +6,12 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Iterable, Sequence
 
-from bp_etl.adapters.base import Bar
+from bp_etl.adapters.base import Bar, NavRow
 
 DEFAULT_TOLERANCES = {"bfq": 0.001, "hfq": 0.003}  # 收盘差 / 收益率差
 
@@ -45,12 +46,17 @@ def sanitize_bars(
     issues: list[QualityIssue] = []
     for bar in bars:
         reason: str | None = None
+        values = {key: getattr(bar, key) for key in ("open", "high", "low", "close", "volume", "amount", "pct_change")}
         if bar.trade_date > today:
             reason = "future_date"
+        elif any(v is not None and not math.isfinite(v) for v in values.values()):
+            reason = "nonfinite"
         elif not bar.close or bar.close <= 0:
             reason = "close_non_positive"
         elif bar.volume is not None and bar.volume < 0:
             reason = "negative_volume"
+        elif bar.amount is not None and bar.amount < 0:
+            reason = "negative_amount"
         else:
             ohlc = [value for value in (bar.open, bar.high, bar.low) if value is not None]
             if bar.low is not None and bar.high is not None and bar.low > bar.high:
@@ -59,6 +65,10 @@ def sanitize_bars(
                 reason = "low_gt_close"
             elif bar.high is not None and bar.high < bar.close:
                 reason = "high_lt_close"
+            elif bar.open is not None and bar.low is not None and bar.open < bar.low:
+                reason = "low_gt_open"
+            elif bar.open is not None and bar.high is not None and bar.open > bar.high:
+                reason = "high_lt_open"
             elif ohlc and min(ohlc) <= 0:
                 reason = "non_positive_price"
         if reason is None:
@@ -68,10 +78,52 @@ def sanitize_bars(
                 QualityIssue(
                     dataset=dataset, kind=reason, severity="error",
                     symbol=bar.symbol, trade_date=bar.trade_date,
-                    detail={"close": bar.close, "open": bar.open, "high": bar.high, "low": bar.low},
+                    detail={
+                        **{k: v if v is None or math.isfinite(v) else str(v) for k, v in values.items()},
+                        "adjust": bar.adjust, "source": bar.source,
+                    },
                 )
             )
     return good, issues
+
+
+def sanitize_navs(
+    rows: Sequence[NavRow], trade_date: date, codes: Sequence[str],
+) -> tuple[list[NavRow], list[QualityIssue]]:
+    """一个份额和净值日只发布一条无争议的观测。不得用价格或前值补缺。"""
+    eligible = set(codes)
+    good: dict[str, NavRow] = {}
+    disputed: set[str] = set()
+    issues: list[QualityIssue] = []
+    for row in rows:
+        code = row.fund_code
+        reason = None
+        previous = good.get(code)
+        if row.trade_date != trade_date or code not in eligible:
+            reason = "unexpected_nav"
+        elif not row.nav or not math.isfinite(row.nav) or row.nav <= 0 or (
+            row.acc_nav is not None and (not math.isfinite(row.acc_nav) or row.acc_nav <= 0)
+        ):
+            reason = "invalid_nav"
+        elif previous and (
+            previous.nav != row.nav or
+            any(a is not None and b is not None and a != b for a, b in (
+                (previous.acc_nav, row.acc_nav), (previous.growth_pct, row.growth_pct),
+                (previous.distribution, row.distribution),
+            ))
+        ):
+            reason = "conflicting_nav"
+            disputed.add(code)
+            good.pop(code)
+        elif code not in disputed and (not previous or row.source == "em_lsjz"):
+            good[code] = row
+        if reason:
+            issues.append(QualityIssue(
+                "fund_nav", reason, "error", code, row.trade_date,
+                {"source": row.source, "nav": str(row.nav), "acc_nav": str(row.acc_nav),
+                 "previous": str(previous) if previous else None},
+            ))
+    return list(good.values()), issues
 
 
 def evaluate(
@@ -126,32 +178,36 @@ def cross_source_issues(
 ) -> list[QualityIssue]:
     """双源同日收盘比对：bfq 差 ≤0.1%，hfq 用收益率差 ≤0.3%。"""
     tol = tolerance_ratio if tolerance_ratio is not None else DEFAULT_TOLERANCES.get(adjust, 0.003)
-    primary_by_date = {bar.trade_date: bar.close for bar in primary if bar.close}
-    check_by_date = {bar.trade_date: bar.close for bar in check if bar.close}
-    dates = sorted(set(primary_by_date) & set(check_by_date))
-    if len(dates) >= 2:
-        # hfq 绝对价可能不同基准：用收益率比较
-        ret_p = primary_by_date[dates[-1]] / primary_by_date[dates[-2]] - 1.0
-        ret_c = check_by_date[dates[-1]] / check_by_date[dates[-2]] - 1.0
-        if abs(ret_p - ret_c) > tol * 10:
-            return [
-                QualityIssue(
-                    dataset=dataset, kind="cross_source", severity="warn",
-                    trade_date=dates[-1],
-                    detail={"primary_ret": ret_p, "check_ret": ret_c, "adjust": adjust},
-                )
-            ]
-        return []
-    for day in dates:
-        base = check_by_date[day]
-        if base and abs(primary_by_date[day] / base - 1.0) > tol:
-            return [
-                QualityIssue(
-                    dataset=dataset, kind="cross_source", severity="warn", trade_date=day,
-                    detail={"primary": primary_by_date[day], "check": base, "adjust": adjust},
-                )
-            ]
-    return []
+    def grouped(bars: Sequence[Bar]) -> dict[str, dict[date, float]]:
+        out: dict[str, dict[date, float]] = {}
+        for bar in bars:
+            if bar.adjust == adjust and bar.close > 0 and math.isfinite(bar.close):
+                out.setdefault(bar.symbol, {})[bar.trade_date] = bar.close
+        return out
+
+    left, right = grouped(primary), grouped(check)
+    issues = []
+    for symbol in sorted(left.keys() & right.keys()):
+        a, b = left[symbol], right[symbol]
+        common = sorted(a.keys() & b.keys())
+        for i, day in enumerate(common):
+            if adjust == "bfq":
+                x, y = a[day], b[day]
+                diff = abs(x / y - 1)
+                detail = {"primary": x, "check": y}
+            elif i:
+                previous = common[i - 1]
+                x, y = a[day] / a[previous] - 1, b[day] / b[previous] - 1
+                diff = abs(x - y)
+                detail = {"previous": str(previous), "primary_ret": x, "check_ret": y}
+            else:
+                continue
+            if diff > tol:
+                issues.append(QualityIssue(
+                    dataset, "cross_source", "warn", symbol, day,
+                    {**detail, "adjust": adjust, "diff": diff, "tolerance": tol},
+                ))
+    return issues
 
 
 def ratio_drift_issues(

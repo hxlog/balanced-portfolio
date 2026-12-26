@@ -25,6 +25,13 @@ import numpy as np
 import pandas as pd
 
 
+def valid_prices(prices: pd.DataFrame) -> pd.DataFrame:
+    """统一可用报价和撮合条件，禁止零价、无限值及重复日期参与回测。"""
+    if not prices.columns.is_unique or not prices.index.is_unique:
+        raise ValueError("行情面板含重复资产或日期")
+    return prices.where(np.isfinite(prices) & prices.gt(0)).sort_index()
+
+
 def union_calendar(prices: pd.DataFrame) -> list:
     """各成分有效交易日的并集(排序)。"""
     all_dates: set = set()
@@ -76,6 +83,15 @@ def cum_valid_counts(prices_aligned: pd.DataFrame) -> np.ndarray:
     return np.cumsum((~np.isnan(prices_aligned.values)).astype(np.int64), axis=0)
 
 
+def entry_assets(
+    assets: list[str], cum_valid: np.ndarray, k: int, lookback: int, min_window: int,
+) -> list[str]:
+    """建仓仅用昨日及更早历史估计权重，当日仅校验有无真实成交价。"""
+    available = set(available_at(assets, cum_valid, k - 1, lookback, min_window))
+    tradable = cum_valid[k] > cum_valid[k - 1]
+    return [a for a, live in zip(assets, tradable) if live and a in available]
+
+
 def compute_coverage(
     prices: pd.DataFrame,
     lookback: int,
@@ -110,6 +126,7 @@ def compute_coverage(
     if prices is None or prices.empty or len(prices.columns) == 0:
         return {"effective_start": None, "assets": []}
 
+    prices = valid_prices(prices)
     assets = list(prices.columns)
     if lookback < 2:
         lookback = 2
@@ -137,15 +154,17 @@ def compute_coverage(
     k_min = min_window + 1
 
     k_user = (
-        next((k for k, d in enumerate(price_dates) if d >= user_start), k_min)
+        next((k for k, d in enumerate(price_dates) if pd.Timestamp(d).date() >= user_start), len(price_dates))
         if user_start is not None
         else 0
     )
     start_k = max(k_min, k_user)
 
     k0: Optional[int] = None
+    covered_at_start = set()
     for k in range(start_k, len(price_dates)):
-        if available_at(assets, cum_valid, k - 1, lookback, min_window):
+        covered_at_start = set(entry_assets(assets, cum_valid, k, lookback, min_window))
+        if covered_at_start:
             k0 = k
             break
 
@@ -158,7 +177,7 @@ def compute_coverage(
     for k in range(k_min, len(price_dates)):
         if not remaining:
             break
-        for a in available_at(assets, cum_valid, k - 1, lookback, min_window):
+        for a in entry_assets(assets, cum_valid, k, lookback, min_window):
             if a in remaining:
                 first_covered[a] = price_dates[k]
                 remaining.discard(a)
@@ -171,11 +190,7 @@ def compute_coverage(
                 "first_date": _first_valid(prices, a),
                 "last_date": _last_valid(prices, a),
                 "first_covered_date": first_covered[a],
-                "covered_at_start": (
-                    effective_start is not None
-                    and first_covered[a] is not None
-                    and first_covered[a] <= effective_start
-                ),
+                "covered_at_start": a in covered_at_start,
             }
             for a in assets
         ],

@@ -22,7 +22,7 @@ from typing import Callable, Optional
 import numpy as np
 import pandas as pd
 
-from .coverage import available_at, effective_min_window, union_calendar
+from .coverage import available_at, effective_min_window, entry_assets, union_calendar, valid_prices
 from .optimizer import optimize
 
 
@@ -55,6 +55,69 @@ class BacktestResult:
     daily_weights: pd.DataFrame = field(default_factory=pd.DataFrame)
     # 逐日交易成本(占NAV比例, 建仓日及再平衡日>0, 其余为0), 供绩效归因拆解。
     daily_costs: pd.Series = field(default_factory=lambda: pd.Series(dtype="float64"))
+    buy_hold_nav: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
+
+
+@dataclass
+class BenchmarkPortfolio:
+    prices: pd.DataFrame
+    weights: np.ndarray
+
+
+def trade_cost(
+    delta: np.ndarray, buy_rate: float, stamp_rate: float,
+) -> tuple[float, float]:
+    """双边换手和占调仓前净值的交易费用。"""
+    turnover = float(np.abs(delta).sum())
+    sells = float(np.maximum(-delta, 0.0).sum())
+    return turnover, turnover * buy_rate + sells * stamp_rate
+
+
+def can_rebalance(actual: np.ndarray, target: np.ndarray, tradable: np.ndarray) -> bool:
+    """整篮调仓遇到不能成交的腿时延期，空目标不代表清盘。"""
+    if not np.isclose(target.sum(), 1.0):
+        return False
+    return bool(np.all(tradable | (np.abs(target - actual) <= 1e-12)))
+
+
+def buy_hold_curve(prices: pd.DataFrame, initial: pd.Series, cost: float) -> pd.Series:
+    """初始目标按真实价格建仓，之后保持份额，休市只按左侧价格估值。"""
+    held = prices.loc[:, initial > 0].ffill()
+    relative = held.div(held.iloc[0])
+    return (relative @ initial.loc[held.columns]) * (1.0 - cost)
+
+
+def benchmark_path(
+    benchmark: pd.Series | BenchmarkPortfolio, dates: list,
+    buy_rate: float = 0.0, stamp_rate: float = 0.0,
+) -> pd.DataFrame:
+    """首个各腿均可交易日建仓。多腿基准在可交易日收盘调回固定比例。"""
+    if isinstance(benchmark, pd.Series):
+        benchmark = BenchmarkPortfolio(benchmark.to_frame(), np.ones(1))
+    prices = valid_prices(benchmark.prices).reindex(dates)
+    weights = np.asarray(benchmark.weights, dtype=float)
+    if weights.shape != (prices.shape[1],) or (weights < 0).any() or not np.isclose(weights.sum(), 1.0):
+        raise ValueError("基准权重须非负、合计为 1 且与基准资产对应")
+    common = prices.notna().all(axis=1)
+    if not common.any():
+        return pd.DataFrame(columns=["nav", "ret"], dtype=float)
+    start = int(np.flatnonzero(common.to_numpy())[0])
+    prices = prices.iloc[start:]
+    returns = prices.ffill().pct_change(fill_method=None).to_numpy(dtype=float)
+    can_trade = common.iloc[start:].to_numpy()
+    actual = weights.copy()
+    ret = np.zeros(len(prices))
+    ret[0] = -buy_rate
+    for k in range(1, len(prices)):
+        grown = actual * (1.0 + returns[k])
+        growth = float(grown.sum())
+        actual = grown / growth
+        if can_trade[k]:
+            _, cost = trade_cost(weights - actual, buy_rate, stamp_rate)
+            actual = weights
+            growth *= 1.0 - cost
+        ret[k] = growth - 1.0
+    return pd.DataFrame({"nav": np.cumprod(1.0 + ret), "ret": ret}, index=prices.index)
 
 
 def _union_calendar(prices: pd.DataFrame) -> list:
@@ -78,7 +141,7 @@ def _filter_quadrants(
 
 def run_backtest(
     prices: pd.DataFrame,
-    benchmark: pd.Series,
+    benchmark: pd.Series | BenchmarkPortfolio,
     quadrant_assets: Optional[dict[str, list[str]]],
     method: str = "quadrant_inner_sharpe_outer_rp",
     ratio: str = "sharpe",
@@ -86,7 +149,7 @@ def run_backtest(
     min_window: int = 60,
     max_weight: Optional[float] = None,
     rebalance_band: float = 0.05,
-    risk_free: float = 0.0,
+    risk_free: float = 0.015,
     fee_rate: float = 0.0,
     slippage_rate: float = 0.0,
     stamp_duty_rate: float = 0.0,
@@ -94,6 +157,7 @@ def run_backtest(
     user_start: Optional[date] = None,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> BacktestResult:
+    prices = valid_prices(prices)
     assets = list(prices.columns)
     if not assets:
         raise ValueError("无成分资产")
@@ -110,7 +174,7 @@ def run_backtest(
 
     prices_aligned = prices.reindex(price_dates)
     # ffill(左锚)使内部缺口日收益=0、复牌日收益=真实缺口收益, 消除插值右锚的未来函数泄漏。
-    returns_df = prices_aligned.ffill().pct_change()
+    returns_df = prices_aligned.ffill().pct_change(fill_method=None)
 
     # ---- 滚动增量矩(前缀和): 均值/协方差 O(n²) 取窗 ----
     Rv = returns_df.values.astype(float)              # (T, n), 第0行及未上市为 NaN
@@ -141,8 +205,10 @@ def run_backtest(
         cov = (s2 - np.outer(s1, s1) / m) / (m - 1)
         return mean, cov
 
-    def opt(end_idx: int, warm: Optional[pd.Series] = None) -> tuple[pd.Series, Optional[dict]]:
-        avail = available_assets(end_idx)
+    def opt(
+        end_idx: int, warm: Optional[pd.Series] = None, *, initial: Optional[list[str]] = None,
+    ) -> tuple[pd.Series, Optional[dict]]:
+        avail = available_assets(end_idx) if initial is None else initial
         if not avail:
             return pd.Series(0.0, index=assets), None
         mean, cov = _moments(end_idx, avail)
@@ -162,7 +228,7 @@ def run_backtest(
         return w, qw
 
     k_user = (
-        next((k for k, d in enumerate(price_dates) if d >= user_start), k_min)
+        next((k for k, d in enumerate(price_dates) if pd.Timestamp(d).date() >= user_start), len(price_dates))
         if user_start is not None
         else 0
     )
@@ -170,7 +236,8 @@ def run_backtest(
 
     k0 = None
     for k in range(start_k, len(price_dates)):
-        if available_assets(k - 1):
+        initial = entry_assets(assets, cum_valid, k, lookback, min_window)
+        if initial:
             k0 = k
             break
     if k0 is None:
@@ -178,9 +245,7 @@ def run_backtest(
 
     effective_start = price_dates[k0]
 
-    bench = benchmark.reindex(price_dates).ffill()
-
-    target0, quad0 = opt(k0 - 1)
+    target0, quad0 = opt(k0 - 1, initial=initial)
     w_actual = target0.copy()
     last_target = target0
     prev_opt = target0
@@ -194,7 +259,7 @@ def run_backtest(
     # 建仓: 0 → target 视作买入周转=1, 计佣金+滑点 (无卖出则无印花税)
     inception_cost = 1.0 * (commission_rate + slip_rate)
     nav = max(0.0, 1.0 - inception_cost)
-    bench_nav = 1.0
+    bench = benchmark_path(benchmark, price_dates[k0:], inception_cost, stamp_rate)
 
     rebalances: list[Rebalance] = [
         Rebalance(
@@ -205,8 +270,7 @@ def run_backtest(
     ]
 
     rows = [
-        {"trade_date": effective_start, "nav": nav, "benchmark_nav": 1.0,
-         "ret": -inception_cost if inception_cost > 0 else 0.0, "bench_ret": 0.0}
+        {"trade_date": effective_start, "nav": nav, "ret": -inception_cost}
     ]
     # 建仓日权重(当日无收益), 记录用于归因
     weight_rows: list[dict] = [{"trade_date": effective_start, **target0.to_dict()}]
@@ -228,24 +292,15 @@ def run_backtest(
         s = grown.sum()
         w_actual = grown / s if s > 0 else w_actual
 
-        b_t = bench.iloc[k]
-        b_prev = bench.iloc[k - 1]
-        bench_ret = float(b_t / b_prev - 1.0) if pd.notna(b_t) and pd.notna(b_prev) and b_prev else 0.0
-        bench_nav *= 1.0 + bench_ret
-
         target, quad = opt(k, warm=prev_opt)
         prev_opt = target
         dev_s = (w_actual - target).abs()
         dev = float(dev_s.max())
         cost_of_day = 0.0
-        if dev > rebalance_band:
+        if dev > rebalance_band and can_rebalance(w_actual.values, target.values, real_mask[k]):
             prev = w_actual.copy()
             delta = target - prev
-            buy_turnover = float(delta.clip(lower=0.0).sum())
-            sell_turnover = float((-delta.clip(upper=0.0)).sum())
-            turnover = buy_turnover + sell_turnover
-            # 买卖双边缴手续费+滑点; 卖出单边另缴印花税。
-            cost = turnover * (commission_rate + slip_rate) + sell_turnover * stamp_rate
+            _, cost = trade_cost(delta.values, inception_cost, stamp_rate)
             if cost > 0:
                 nav *= max(0.0, 1.0 - cost)
                 port_ret = (1.0 + port_ret) * max(0.0, 1.0 - cost) - 1.0
@@ -259,7 +314,7 @@ def run_backtest(
                     trade_date=day,
                     reason=(
                         f"再平衡：{trigger} 实际权重 {drift_w*100:.2f}% 偏离目标 {target_w*100:.2f}%"
-                        f"（{dev*100:.2f}pp > {band_pp:.0f}pp）"
+                        f"（{dev*100:.2f}pp > {band_pp:.2f}pp）"
                     ),
                     target_weights=_round(target.to_dict()),
                     prev_weights=_round(prev.to_dict()),
@@ -272,15 +327,14 @@ def run_backtest(
             last_target = target
             quadrant_weights = quad
 
-        rows.append(
-            {"trade_date": day, "nav": nav, "benchmark_nav": bench_nav,
-             "ret": port_ret, "bench_ret": bench_ret}
-        )
+        rows.append({"trade_date": day, "nav": nav, "ret": port_ret})
         cost_list.append(cost_of_day)
         if progress_cb and (step_i == 1 or step_i == total_steps or step_i % 50 == 0):
             progress_cb(step_i, total_steps, f"{method} 回测 {step_i}/{total_steps} 交易日")
 
     nav_df = pd.DataFrame(rows).set_index("trade_date")
+    nav_df["benchmark_nav"] = bench["nav"]
+    nav_df["bench_ret"] = bench["ret"]
     daily_weights = (
         pd.DataFrame(weight_rows).set_index("trade_date").reindex(columns=assets).fillna(0.0)
     )
@@ -312,7 +366,7 @@ def run_backtest(
         latest_target=_round(last_target.to_dict()),
         latest_drift=_round(w_actual.to_dict()),
         quadrant_weights=_round(quadrant_weights) if quadrant_weights else None,
-        end_optimal_target=_round(end_optimal_target.to_dict()),
+        end_optimal_target=_round(end_optimal_target.to_dict()) if end_optimal_target.sum() else {},
         end_optimal_quadrant_weights=_round(end_optimal_quad) if end_optimal_quad else None,
         corr_labels=corr_labels,
         corr_matrix=corr_matrix,
@@ -320,6 +374,7 @@ def run_backtest(
         as_of=price_dates[-1],
         daily_weights=daily_weights,
         daily_costs=daily_costs,
+        buy_hold_nav=buy_hold_curve(prices_aligned.iloc[k0:], target0, inception_cost),
     )
 
 

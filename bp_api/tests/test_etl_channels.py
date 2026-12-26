@@ -123,3 +123,51 @@ def test_channel_manager_uses_configured_relay() -> None:
     assert channel.channel_kind == "relay_sg"
     assert channel.proxy == "http://127.0.0.1:10809"
     assert manager.snapshot().get("em_kline", {}).get("channel") == "relay_sg"
+
+
+def test_retry_after_blocks_all_workers_and_records_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = FakeResponse(429)
+    response.headers = {"Retry-After": "600"}
+    transport = FakeTransport([response, FakeResponse()])
+    monkeypatch.setattr(Channel, "_build_transport", lambda *_: transport)
+    manager = ChannelManager(_config())
+    with pytest.raises(ChannelBanned):
+        manager.spawn("em_lsjz").get("https://example.com")
+    with pytest.raises(ChannelBanned):
+        manager.spawn("em_lsjz").get("https://example.com")
+    snapshot = manager.snapshot()["em_lsjz"]
+    assert (snapshot["failed"], snapshot["ok"], snapshot["banned_count"]) == (1, 0, 1)
+
+
+def test_retry_after_holds_for_entire_delay() -> None:
+    fc = FakeClock()
+    response = FakeResponse(503)
+    response.headers = {"Retry-After": "720"}
+    channel = Channel(
+        "em_lsjz", channel_kind="direct", proxy=None, rate_per_sec=10,
+        clock=fc.clock, sleep=fc.sleep, transport=FakeTransport([response, FakeResponse()]),
+    )
+    with pytest.raises(ChannelBanned):
+        channel.get("https://example.com")
+    fc.now += 719.9
+    with pytest.raises(ChannelBanned):
+        channel.get("https://example.com")
+    fc.now += 0.2
+    assert channel.get("https://example.com").status_code == 200
+
+
+def test_token_bucket_keeps_parallel_workers_spaced() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import time
+
+    barrier = threading.Barrier(4)
+    bucket = TokenBucket(20)
+    def acquire(_):
+        barrier.wait(timeout=5)
+        bucket.acquire()
+        return time.monotonic()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        arrivals = sorted(pool.map(acquire, range(4)))
+    assert arrivals[-1] - arrivals[0] >= 0.14

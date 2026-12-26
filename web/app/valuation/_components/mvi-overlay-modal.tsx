@@ -2,7 +2,7 @@
 
 /**
  * MVI 展开图（需求 6）：modal 双轴图。
- * - 左轴 MVI（周频、0~100），右轴指数点位（bfq 收盘）；
+ * - 左轴 MVI（日频、0~100），右轴指数点位（bfq 收盘）；
  * - 4 只指数可切换（默认中证全指），不同颜色、自适应宽度、hover 十字线 tooltip；
  * - 指数点位数据缺失时保留 MVI 曲线并明确提示「数据建设中」，不伪造点位。
  */
@@ -109,7 +109,7 @@ export function MviOverlayModal({
         <DialogHeader>
           <DialogTitle>MVI × 指数 · 双轴图</DialogTitle>
           <DialogDescription>
-            左轴 MVI（周频，0~100）· 右轴指数点位（bfq 收盘）；切换指数为本地切换，不重载页面。
+            左轴 MVI（日频，0~100）· 右轴指数点位（bfq 收盘）；切换指数不重载页面。
           </DialogDescription>
         </DialogHeader>
 
@@ -138,7 +138,7 @@ export function MviOverlayModal({
               <b className="font-mono tabular-nums text-foreground">
                 {latestMvi ? latestMvi.mvi.toFixed(2) : "—"}
               </b>
-              {latestMvi ? " · " + (latestMvi.zone || "—") : ""}
+              {latestMvi ? " · " + (latestMvi.regime || "—") : ""}
             </span>
             <span>
               {indexName}{" "}
@@ -183,7 +183,7 @@ export function MviOverlayModal({
         </div>
 
         <p className="text-[10px] leading-relaxed text-muted-foreground">
-          口径：MVI 为周频序列（ISO 周去重，104 周滚动分位）；指数点位来自 bp_index_quote_daily（bfq，原币）。
+          口径：MVI 为日频、仅用历史信息且通过样本外检验后发布的序列；指数点位来自 bp_index_quote_daily（bfq，原币）。
           MVI 最新 {latestMvi?.as_of ?? "—"} · 点位截至 {latestIndex?.date ?? "—"}。
         </p>
       </DialogContent>

@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { apiBase, readSessionToken, setSessionToken } from "@/lib/session-server";
+import {
+  apiBase,
+  internalHeaders,
+  readSessionToken,
+  setSessionToken,
+} from "@/lib/session-server";
 
 export async function POST(request: NextRequest) {
   let token = await readSessionToken();
@@ -14,7 +19,7 @@ export async function POST(request: NextRequest) {
   }
   const res = await fetch(`${apiBase()}/api/auth/refresh`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}` },
+    headers: internalHeaders({ Authorization: `Bearer ${token}` }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

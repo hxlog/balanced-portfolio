@@ -29,6 +29,7 @@ from . import auth, db, repositories as repo
 from .basket import build_latest_result
 from .quant.basket import (
     DEFAULT_FEE_RATE,
+    DEFAULT_RISK_FREE,
     DEFAULT_SLIPPAGE_RATE,
     DEFAULT_STAMP_DUTY_RATE,
     METHODS,
@@ -37,24 +38,45 @@ from .repositories import _json_safe
 from .schemas import BasketCopyIn, BasketSaveIn, BasketUpdateIn
 from .settings import load_settings
 
-_BASKET_COLUMNS = (
-    "basket_id, owner_user_id, name, description, method, assets, params,"
+_SCOPES = ("demo", "mine")
+
+_SQL_FETCH_BASKET = (
+    "SELECT basket_id, owner_user_id, name, description, method, assets, params,"
     " latest_result, is_demo, display_order, created_at, updated_at"
+    " FROM bp_basket WHERE basket_id = %s"
 )
-# 列表只读摘要：latest_result 含完整 nav 时单行可达数百 KB，列表接口裁掉 nav
-# （详情接口仍返回完整 latest_result，供构建器还原净值曲线）。
-_BASKET_LIST_COLUMNS = (
-    "basket_id, owner_user_id, name, description, method, assets, params,"
+_SQL_LIST_DEMO = (
+    "SELECT basket_id, owner_user_id, name, description, method, assets, params,"
     " latest_result - 'nav' AS latest_result, is_demo, display_order,"
     " created_at, updated_at"
+    " FROM bp_basket WHERE is_demo = TRUE"
+    " ORDER BY display_order ASC NULLS LAST, basket_id ASC"
 )
-_DEMO_ORDER = "ORDER BY display_order ASC NULLS LAST, basket_id ASC"
-_ALL_ORDER = (
-    "ORDER BY is_demo DESC,"
+_SQL_LIST_MINE = (
+    "SELECT basket_id, owner_user_id, name, description, method, assets, params,"
+    " latest_result - 'nav' AS latest_result, is_demo, display_order,"
+    " created_at, updated_at"
+    " FROM bp_basket WHERE owner_user_id = %s AND is_demo = FALSE"
+    " ORDER BY updated_at DESC, basket_id DESC"
+)
+_SQL_LIST_ALL = (
+    "SELECT basket_id, owner_user_id, name, description, method, assets, params,"
+    " latest_result - 'nav' AS latest_result, is_demo, display_order,"
+    " created_at, updated_at"
+    " FROM bp_basket"
+    " ORDER BY is_demo DESC,"
     " CASE WHEN is_demo THEN display_order END ASC NULLS LAST,"
     " updated_at DESC"
 )
-_SCOPES = ("demo", "mine")
+_SQL_LIST_USER_VISIBLE = (
+    "SELECT basket_id, owner_user_id, name, description, method, assets, params,"
+    " latest_result - 'nav' AS latest_result, is_demo, display_order,"
+    " created_at, updated_at"
+    " FROM bp_basket WHERE is_demo = TRUE OR owner_user_id = %s"
+    " ORDER BY is_demo DESC,"
+    " CASE WHEN is_demo THEN display_order END ASC NULLS LAST,"
+    " updated_at DESC"
+)
 
 
 def _basket_row(row, columns) -> dict:
@@ -63,10 +85,7 @@ def _basket_row(row, columns) -> dict:
 
 
 def _fetch_basket(cur, basket_id: int) -> Optional[dict]:
-    cur.execute(
-        f"SELECT {_BASKET_COLUMNS} FROM bp_basket WHERE basket_id = %s",
-        (basket_id,),
-    )
+    cur.execute(_SQL_FETCH_BASKET, (basket_id,))
     row = cur.fetchone()
     if row is None:
         return None
@@ -126,7 +145,7 @@ def _clamp_rate(value: Any, default: float, lo: float, hi: float) -> float:
     return min(float(hi), max(float(lo), fv))
 
 
-def _recompute_params(raw: Any) -> dict:
+def _recompute_params(raw: Any, *, default_risk_free: float = DEFAULT_RISK_FREE) -> dict:
     """从 bp_basket.params 解析回测参数（与 /api/basket/backtest 同口径）。"""
     data = raw if isinstance(raw, dict) else {}
     try:
@@ -139,10 +158,23 @@ def _recompute_params(raw: Any) -> dict:
     except (TypeError, ValueError):
         band = 0.05
     band = min(1.0, max(0.0, band))
-    try:
-        risk_free = float(data.get("risk_free", 0.0) or 0.0)
-    except (TypeError, ValueError):
-        risk_free = 0.0
+    raw_rf = data.get("risk_free")
+    if raw_rf is None:
+        risk_free = float(default_risk_free)
+    else:
+        try:
+            risk_free = float(raw_rf)
+        except (TypeError, ValueError):
+            risk_free = float(default_risk_free)
+    raw_cap = data.get("max_weight")
+    max_weight: Optional[float] = None
+    if raw_cap is not None:
+        try:
+            candidate = float(raw_cap)
+        except (TypeError, ValueError):
+            candidate = float("nan")
+        if math.isfinite(candidate) and 0 < candidate <= 1:
+            max_weight = candidate
     budget = data.get("risk_budget")
     risk_budget = budget if isinstance(budget, dict) and budget else None
     start = _parse_iso_date(data.get("start"))
@@ -153,6 +185,7 @@ def _recompute_params(raw: Any) -> dict:
         "lookback_days": lookback,
         "rebalance_band": band,
         "risk_free": risk_free,
+        "max_weight": max_weight,
         "risk_budget": risk_budget,
         "start": start,
         "end": end,
@@ -181,47 +214,31 @@ def register_routes(app: FastAPI) -> None:
                 if scope == "mine":
                     rows: list[dict] = []
                 else:
-                    cur.execute(
-                        f"SELECT {_BASKET_LIST_COLUMNS} FROM bp_basket"
-                        f" WHERE is_demo = TRUE {_DEMO_ORDER}"
-                    )
+                    cur.execute(_SQL_LIST_DEMO)
                     rows = [
                         _basket_row(r, [d.name for d in cur.description])
                         for r in cur.fetchall()
                     ]
             elif scope == "demo":
-                cur.execute(
-                    f"SELECT {_BASKET_LIST_COLUMNS} FROM bp_basket"
-                    f" WHERE is_demo = TRUE {_DEMO_ORDER}"
-                )
+                cur.execute(_SQL_LIST_DEMO)
                 rows = [
                     _basket_row(r, [d.name for d in cur.description])
                     for r in cur.fetchall()
                 ]
             elif scope == "mine":
-                cur.execute(
-                    f"SELECT {_BASKET_LIST_COLUMNS} FROM bp_basket"
-                    " WHERE owner_user_id = %s AND is_demo = FALSE"
-                    " ORDER BY updated_at DESC, basket_id DESC",
-                    (user.user_id,),
-                )
+                cur.execute(_SQL_LIST_MINE, (user.user_id,))
                 rows = [
                     _basket_row(r, [d.name for d in cur.description])
                     for r in cur.fetchall()
                 ]
             elif user.is_admin:
-                cur.execute(f"SELECT {_BASKET_LIST_COLUMNS} FROM bp_basket {_ALL_ORDER}")
+                cur.execute(_SQL_LIST_ALL)
                 rows = [
                     _basket_row(r, [d.name for d in cur.description])
                     for r in cur.fetchall()
                 ]
             else:
-                cur.execute(
-                    f"SELECT {_BASKET_LIST_COLUMNS} FROM bp_basket"
-                    " WHERE is_demo = TRUE OR owner_user_id = %s"
-                    f" {_ALL_ORDER}",
-                    (user.user_id,),
-                )
+                cur.execute(_SQL_LIST_USER_VISIBLE, (user.user_id,))
                 rows = [
                     _basket_row(r, [d.name for d in cur.description])
                     for r in cur.fetchall()
@@ -408,7 +425,8 @@ def register_routes(app: FastAPI) -> None:
                     pairs.append((symbol, source))
             if not pairs:
                 raise HTTPException(400, "篮子没有有效资产")
-            params = _recompute_params(basket.get("params"))
+            default_rf = repo.get_default_risk_free_rate(conn)
+            params = _recompute_params(basket.get("params"), default_risk_free=default_rf)
             try:
                 panel = repo.load_price_panel(conn, pairs)
             except ValueError as exc:
@@ -424,6 +442,7 @@ def register_routes(app: FastAPI) -> None:
                     lookback_days=params["lookback_days"],
                     rebalance_band=params["rebalance_band"],
                     risk_free=params["risk_free"],
+                    max_weight=params["max_weight"],
                     risk_budget=params["risk_budget"],
                     start=params["start"],
                     end=params["end"],

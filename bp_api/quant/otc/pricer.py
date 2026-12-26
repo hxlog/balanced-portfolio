@@ -115,10 +115,10 @@ def _price_once(
     notional = float(spec["notional"])
     maturity = _parse_date(spec["maturity_date"])
     start = _parse_date(spec["start_date"])
-    day_count = DayCount(spec.get("day_count", "ACT365"))
-    # 金标准双时钟：折现（BUS252）与票息（ACT365）可不同；未显式指定时沿用 day_count。
-    coupon_day_count = DayCount(spec.get("coupon_day_count", spec.get("day_count", "ACT365")))
-    discount_day_count = DayCount(spec.get("discount_day_count", spec.get("day_count", "ACT365")))
+    day_count = DayCount(spec.get("day_count") or "ACT365")
+    # 金标准双时钟：票息/补偿默认 ACT365，折现与路径步长默认 BUS252；显式指定时按指定口径。
+    coupon_day_count = DayCount(spec.get("coupon_day_count") or "ACT365")
+    discount_day_count = DayCount(spec.get("discount_day_count") or "BUS252")
     t_step = int(spec.get("t_step_per_year", 252))
     n_paths = int(spec.get("n_paths", 100_000))
     dt = 1.0 / t_step
@@ -243,19 +243,44 @@ def _price_once(
         strike = _lvl(_f(spec, "strike_pct", 100))
         barrier = _lvl(_f(spec, "barrier_pct", 110))
         parti = float(_f(spec, "parti", 1.0))
-        # rebate 与 analytic(parti * 含 rebate 的单位价)对齐: 也乘 parti
-        rebate_amt = float(_f(spec, "rebate", 0.0)) / s0 * notional * parti
+        rebate_mode = str(spec.get("rebate_mode") or "fixed").lower()
         updown = UpDown(spec.get("updown", "up"))
         inout = InOut(spec.get("inout", "out"))
         callput = CallPut(spec.get("callput", "call"))
         discrete = bool(spec.get("discrete_obs", True))
 
-        def payoff_fn(paths):
-            return eng.barrier_payoff(
-                paths, strike=strike, barrier=barrier, rebate=rebate_amt, parti=parti, updown=updown,
-                inout=inout, callput=callput, s0=s0, notional=notional, discount=mat_discount,
-                discrete=discrete,
-            )
+        if rebate_mode == "annualized":
+            rebate_rate = float(_f(spec, "rebate_rate", _f(spec, "rebate", 0.0)))
+            ko_future = [d for d in _resolve_ko_dates(spec, cal, start, maturity) if d > valuation]
+            ko_obs_idx = np.array([cal.business_offset(valuation, d) for d in ko_future], dtype=int)
+            ko_rebate_amounts = np.array([
+                rebate_rate * year_fraction(coupon_day_count, start, d, cal) * notional
+                for d in ko_future
+            ], dtype=float)
+            ko_discounts = np.array([
+                _df(r, discount_day_count, valuation, d, cal)
+                for d in ko_future
+            ], dtype=float)
+            rebate_amt = float(ko_rebate_amounts[-1]) if len(ko_rebate_amounts) else 0.0
+
+            def payoff_fn(paths):
+                return eng.barrier_payoff(
+                    paths, strike=strike, barrier=barrier, rebate=rebate_amt, parti=parti,
+                    updown=updown, inout=inout, callput=callput, s0=s0, notional=notional,
+                    discount=mat_discount, discrete=discrete, rebate_mode="annualized",
+                    ko_obs_idx=ko_obs_idx, ko_rebate_amounts=ko_rebate_amounts,
+                    ko_discounts=ko_discounts,
+                )
+        else:
+            # fixed 模式：rebate 与 analytic(parti * 含 rebate 的单位价)对齐: 也乘 parti
+            rebate_amt = float(_f(spec, "rebate", 0.0)) / s0 * notional * parti
+
+            def payoff_fn(paths):
+                return eng.barrier_payoff(
+                    paths, strike=strike, barrier=barrier, rebate=rebate_amt, parti=parti,
+                    updown=updown, inout=inout, callput=callput, s0=s0, notional=notional,
+                    discount=mat_discount, discrete=discrete, rebate_mode="fixed",
+                )
 
     batch = int(spec.get("mc_batch", 20000))
     mean_pv, mean_path = eng.mc_expectation(
@@ -386,6 +411,7 @@ def _detect_status(
     spec, cal, s0, start, maturity, valuation, rebased: Optional[pd.Series]
 ) -> tuple[str, list[dict], Optional[float], Optional[date], Optional[date]]:
     """返回 (status, events, spot_val, ko_event_date, first_ki_date)。"""
+    spec = dict(spec)
     events: list[dict] = []
     product = ProductType(spec["product_type"])
     spot_val: Optional[float] = None
@@ -468,7 +494,7 @@ def _phoenix_accrued_coupons_pv(
     """凤凰已派期间票息现值 (asof 视角); 观察日点位 >= 派息障碍则计入。"""
     start = _parse_date(spec["start_date"])
     maturity = _parse_date(spec["maturity_date"])
-    day_count = DayCount(spec.get("day_count", "ACT365"))
+    discount_day_count = DayCount(spec.get("discount_day_count") or "BUS252")
     notional = float(spec["notional"])
     r = float(spec["r"])
     period = float(_f(spec, "period_coupon", 0.0)) * notional
@@ -481,7 +507,7 @@ def _phoenix_accrued_coupons_pv(
         if lvl is None:
             continue
         if lvl >= coupon_line:
-            total += period * _df(r, day_count, asof, od, cal)
+            total += period * _df(r, discount_day_count, asof, od, cal)
     return total
 
 
@@ -496,7 +522,8 @@ def _knocked_out_pv(
     """已敲出终止: 锁定票息现值 (雪球敲出票息 / 凤凰累计期间派息)。"""
     product = ProductType(spec["product_type"])
     start = _parse_date(spec["start_date"])
-    day_count = DayCount(spec.get("day_count", "ACT365"))
+    coupon_day_count = DayCount(spec.get("coupon_day_count") or "ACT365")
+    discount_day_count = DayCount(spec.get("discount_day_count") or "BUS252")
     notional = float(spec["notional"])
     r = float(spec["r"])
     sgn = sign_of(spec.get("direction", "buy"))
@@ -506,8 +533,8 @@ def _knocked_out_pv(
             spec, cal, rebased, s0, end_date=ko_date, asof=start,
         )
     coupon_out = float(_f(spec, "coupon_out", 0.0))
-    yf = year_fraction(day_count, start, ko_date, cal)
-    return sgn * coupon_out * notional * yf * _df(r, day_count, start, ko_date, cal)
+    yf = year_fraction(coupon_day_count, start, ko_date, cal)
+    return sgn * coupon_out * notional * yf * _df(r, discount_day_count, start, ko_date, cal)
 
 
 def _airbag_barrier_maturity_pv(
@@ -576,7 +603,8 @@ def _maturity_settlement_pv(
         return _airbag_barrier_maturity_pv(spec, market, s0, maturity)
 
     start = _parse_date(spec["start_date"])
-    day_count = DayCount(spec.get("day_count", "ACT365"))
+    coupon_day_count = DayCount(spec.get("coupon_day_count") or "ACT365")
+    discount_day_count = DayCount(spec.get("discount_day_count") or "BUS252")
     notional = float(spec["notional"])
     r = float(spec["r"])
     sgn = sign_of(spec.get("direction", "buy"))
@@ -596,8 +624,8 @@ def _maturity_settlement_pv(
         loss = max(ki_strike - final_spot, 0.0) / s0 * notional
         return -sgn * loss
     coupon_div = float(_f(spec, "coupon_div", _f(spec, "coupon_out", 0.0)))
-    yf = year_fraction(day_count, start, maturity, cal)
-    return sgn * coupon_div * notional * yf * _df(r, day_count, start, maturity, cal)
+    yf = year_fraction(coupon_day_count, start, maturity, cal)
+    return sgn * coupon_div * notional * yf * _df(r, discount_day_count, start, maturity, cal)
 
 
 def _lifecycle_pv(

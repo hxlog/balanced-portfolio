@@ -115,7 +115,7 @@ def test_aggregate_chains_include_tencent_etf_fallback():
 def _fake_btc_raw() -> pd.DataFrame:
     return pd.DataFrame(
         {
-            "date": ["2026-09-01", "2026-09-02", "2026-09-03"],
+            "trade_date": [date(2026, 9, 1), date(2026, 9, 2), date(2026, 9, 3)],
             "open": [108000.0, 109000.0, 110000.0],
             "high": [109500.0, 110500.0, 111500.0],
             "low": [107500.0, 108500.0, 109500.0],
@@ -128,7 +128,7 @@ def _fake_btc_raw() -> pd.DataFrame:
 def test_btc_cme_sina_registered_and_normalized():
     adapter = src.get_adapter("btc_cme_sina")
     assert adapter.akshare_func == "futures_foreign_hist"
-    with patch.object(src.ak, "futures_foreign_hist", return_value=_fake_btc_raw()):
+    with patch.object(src, "_fetch_sina_global_futures", return_value=_fake_btc_raw()):
         df = adapter.fetch("BTC-USD", date(2026, 9, 1), date(2026, 9, 3), {})
     assert list(df["trade_date"]) == [date(2026, 9, 1), date(2026, 9, 2), date(2026, 9, 3)]
     assert float(df["close"].iloc[-1]) == 111000.0
@@ -157,7 +157,7 @@ def test_crypto_yfinance_chain_falls_back_on_rate_limit(raiser):
     )
     with patch.dict(
         src.SOURCES, {"crypto_yfinance": raising}
-    ), patch.object(src.ak, "futures_foreign_hist", return_value=_fake_btc_raw()):
+    ), patch.object(src, "_fetch_sina_global_futures", return_value=_fake_btc_raw()):
         df = src.fetch_with_fallback(
             "crypto_yfinance", "BTC-USD", date(2026, 9, 1), date(2026, 9, 3), {},
             anchor_close=222000.0, anchor_date=date(2026, 9, 3),

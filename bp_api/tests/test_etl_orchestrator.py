@@ -6,7 +6,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 import pytest
 
 import bp_etl.orchestrator as orch_mod
-from bp_etl.adapters.base import Bar
+from bp_etl.adapters.base import Bar, NavRow
 from bp_etl.channels import ChannelManager
 from bp_etl.config import EtlConfig
 from bp_etl.health import RunRecord
@@ -260,7 +260,7 @@ def test_run_due_respects_retry_backoff(monkeypatch: pytest.MonkeyPatch) -> None
     setattr(orch, "_try_lock", lambda c, d: True)
     setattr(orch, "_unlock", lambda c, d: None)
     outcomes = orch.run_due(now=now)
-    assert len(outcomes) == 2  # a_stock 的 bfq/hfq 都应触发（均未达标）
+    assert {r.adjust for r in outcomes} == {"bfq", "hfq", "qfq"}
     # 下一轮仍在退避窗口内：不得重复轰炸源
     outcomes2 = orch.run_due(now=now + timedelta(minutes=1))
     assert outcomes2 == []
@@ -292,9 +292,8 @@ def test_run_backlog_replays_backlog_trade_date(monkeypatch: pytest.MonkeyPatch)
     # 库内覆盖未达标 → 必须按 backlog 日期重放（若达标会被对账逻辑直接清理）
     monkeypatch.setattr(orch, "_db_coverage", lambda *a, **kw: 0.0)
     outcomes = orch.run_backlog(now=now)
-    # a_stock 有 bfq/hfq 两个口径：每个口径都应按 backlog 日期重放
-    assert seen == replay_dates * 2
-    assert len(outcomes) == len(replay_dates) * 2
+    assert seen == replay_dates * 3
+    assert len(outcomes) == len(replay_dates) * 3
 
 def test_run_backlog_clears_stale_entries_without_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
     """库内覆盖已达标的历史 backlog：直接清理，不再发慢请求。"""
@@ -325,3 +324,45 @@ def test_run_backlog_clears_stale_entries_without_fetch(monkeypatch: pytest.Monk
     orch.run_backlog(now=now)
     assert called == [], "达标的历史 backlog 不应再发起抓取波次"
     assert cleared, "应清理达标 backlog"
+
+
+def test_threshold_success_keeps_exact_missing_symbols_and_replays(monkeypatch) -> None:
+    rec = _patch(monkeypatch)
+    codes = [str(600000 + i) for i in range(200)]
+    runner = FakeRunner(REGISTRY["a_stock"], codes, {"hfq": [_bar(c) for c in codes[:-1]]})
+    now = datetime(2026, 11, 23, 16, tzinfo=CN)
+    orch = _orchestrator(FakeConn(), runner, now=now)
+    result = orch.run_wave("a_stock", "hfq", trade_date=D2)
+    assert result.ok and result.coverage == pytest.approx(0.995)
+    missing = [kw["symbols"] for name, (_, kw) in rec.calls if name == "upsert_backlog"]
+    assert missing == [["600199"]]
+    assert all(len(args) == 5 and "600199" not in args[4]
+               for name, (args, _) in rec.calls if name == "clear_backlog")
+    monkeypatch.setattr(orch_mod, "due_backlog_dates",
+                        lambda c, ds, adj, *a, **k: [D2] if adj == "hfq" else [])
+    assert [r.trade_date for r in orch.run_backlog(now=now + timedelta(hours=1))] == [D2]
+
+
+def test_nav_wave_recovers_from_database_without_requeueing_successes(monkeypatch) -> None:
+    rec = _patch(monkeypatch)
+    runner = FakeRunner(REGISTRY["fund_nav"], ["000001", "000002", "000003"], {})
+    now = datetime(2026, 11, 23, 21, tzinfo=CN)
+    conn = FakeConn()
+    orch = _orchestrator(conn, runner, now=now)
+    monkeypatch.setattr(orch, "_db_present_symbols", lambda *args: {"000001", "000002"})
+    monkeypatch.setattr(orch, "_db_coverage", lambda *args, **kw: 2 / 3)
+    rows = [NavRow("000002", D2, 1.2), NavRow("000003", D1, 9), NavRow("000004", D2, 3)]
+    orch._persist(conn, runner.spec, WaveResult("fund_nav", "nav", D2), runner.codes, rows, now)
+    assert [kw["symbols"] for name, (_, kw) in rec.calls if name == "upsert_backlog"] == [["000003"]]
+    assert [args[1] for name, (args, _) in rec.calls if name == "write_navs"] == [[rows[0]]]
+
+
+def test_force_cannot_import_future_or_before_close(monkeypatch) -> None:
+    _patch(monkeypatch)
+    now = datetime(2026, 11, 23, 14, tzinfo=CN)
+    runner = FakeRunner(REGISTRY["a_stock"], ["600036"], {"bfq": []})
+    orch = _orchestrator(FakeConn(), runner, now=now)
+    for day in (D2, D2 + timedelta(days=1)):
+        result = orch.run_wave("a_stock", "bfq", trade_date=day, force=True)
+        assert result.skipped and not result.ok
+    assert runner.fetch_calls == []

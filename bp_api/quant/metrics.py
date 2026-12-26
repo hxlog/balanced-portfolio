@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 DEFAULT_TRADING_DAYS = 244
-DEFAULT_RISK_FREE = 0.0
+DEFAULT_RISK_FREE = 0.015
 
 # 周期 → 交易日数(年初至今与年化单独处理)
 PERIOD_WINDOWS = {
@@ -27,22 +27,22 @@ PERIOD_WINDOWS = {
 }
 
 
-def max_drawdown(nav: pd.Series) -> float:
+def max_drawdown(nav: pd.Series, initial_nav: Optional[float] = None) -> float:
     """最大回撤(负值)。"""
-    roll_max = nav.cummax()
+    roll_max = nav.cummax().clip(lower=initial_nav)
     dd = nav / roll_max - 1.0
     return float(dd.min())
 
 
-def max_drawdown_recovery_days(nav: pd.Series) -> Optional[int]:
+def max_drawdown_recovery_days(nav: pd.Series, initial_nav: Optional[float] = None) -> Optional[int]:
     """最大回撤修复交易日数: 从最大回撤谷底恢复至前高所需天数; 尚未修复返回 None。"""
     nav = nav.dropna()
     if len(nav) < 2:
         return None
-    cummax = nav.cummax()
+    cummax = nav.cummax().clip(lower=initial_nav)
     dd = nav / cummax - 1.0
     trough_i = int(dd.values.argmin())
-    if trough_i <= 0:
+    if dd.iloc[trough_i] >= 0:
         return 0
     peak = float(cummax.iloc[trough_i])
     for j in range(trough_i + 1, len(nav)):
@@ -51,11 +51,11 @@ def max_drawdown_recovery_days(nav: pd.Series) -> Optional[int]:
     return None
 
 
-def _annualized_return(nav: pd.Series, trading_days: int) -> float:
+def _annualized_return(nav: pd.Series, trading_days: int, initial_nav: Optional[float]) -> float:
     n = len(nav) - 1
     if n <= 0:
         return 0.0
-    total = nav.iloc[-1] / nav.iloc[0]
+    total = nav.iloc[-1] / (nav.iloc[0] if initial_nav is None else initial_nav)
     if total <= 0:
         return -1.0
     return float(total ** (trading_days / n) - 1.0)
@@ -66,6 +66,8 @@ def _annualized_vol(rets: pd.Series, trading_days: int) -> float:
 
 
 def _downside_vol(rets: pd.Series, mar_daily: float, trading_days: int) -> float:
+    if rets.empty:
+        return 0.0
     downside = np.minimum(rets.values - mar_daily, 0.0)
     return float(np.sqrt(np.mean(downside**2)) * np.sqrt(trading_days))
 
@@ -82,28 +84,28 @@ def _period_vol(rets: pd.Series, window: int, trading_days: int) -> Optional[flo
     return _annualized_vol(rets.iloc[-window:], trading_days)
 
 
-def _ytd_return(nav: pd.Series) -> Optional[float]:
+def _ytd_return(nav: pd.Series, initial_nav: Optional[float]) -> Optional[float]:
     if nav.empty:
         return None
     last_dt = pd.Timestamp(nav.index[-1])
-    year_start = date(last_dt.year, 1, 1)
-    # 取年初前最后一个净值作为基准(年初首个交易日的前收)
-    base_idx = [d for d in nav.index if d < year_start]
-    base = nav.loc[base_idx[-1]] if base_idx else nav.iloc[0]
+    base = _year_base(nav, last_dt.year, initial_nav)
     return float(nav.iloc[-1] / base - 1.0)
 
 
-def _year_base(nav: pd.Series, year: int) -> float:
+def _year_base(nav: pd.Series, year: int, initial_nav: Optional[float]) -> float:
     """某年的收益基准净值: 该年首个交易日前一天的净值(年初前最后一个)。
 
     起始年没有「前一年末」净值时退化为该年首个净值 —— 此时区间收益率即该年内涨幅。
     """
-    year_start = date(year, 1, 1)
-    prior = [d for d in nav.index if d < year_start]
-    return float(nav.loc[prior[-1]]) if prior else float(nav.iloc[0])
+    prior = nav[pd.DatetimeIndex(nav.index).year < year]
+    if not prior.empty:
+        return float(prior.iloc[-1])
+    return float(nav.iloc[0]) if initial_nav is None else initial_nav
 
 
-def annual_returns(nav: pd.Series, trading_days: int = DEFAULT_TRADING_DAYS) -> dict:
+def annual_returns(
+    nav: pd.Series, trading_days: int = DEFAULT_TRADING_DAYS, *, initial_nav: Optional[float] = None,
+) -> dict:
     """按自然年切分的收益率 + ytd(**全部折算年化**)。
 
     不完整年份(起始年、当年 YTD)**也折算年化**: 时长 <1 年时直接看累计涨幅会系统性
@@ -134,12 +136,9 @@ def annual_returns(nav: pd.Series, trading_days: int = DEFAULT_TRADING_DAYS) -> 
     out: dict[str, Optional[float]] = {}
     for y in years:
         seg = nav[[g == y for g in idx_years]]
-        out[str(y)] = _annualize(seg, _year_base(nav, y))
+        out[str(y)] = _annualize(seg, _year_base(nav, y, initial_nav))
     # ytd: 与「今年」那一列同段同基, 只是年份取末个样本所在年。
-    this_year = years[0]
-    out["ytd"] = _annualize(
-        nav[[g == this_year for g in idx_years]], _year_base(nav, this_year)
-    )
+    out["ytd"] = out[str(years[0])]
     return out
 
 
@@ -235,16 +234,23 @@ def compute_metrics(
     benchmark_nav: Optional[pd.Series] = None,
     risk_free: float = DEFAULT_RISK_FREE,
     trading_days: int = DEFAULT_TRADING_DAYS,
+    *,
+    initial_nav: Optional[float] = None,
 ) -> dict:
-    """计算单条净值序列的绩效 + 周期收益率/波动率。"""
+    """回测传入建仓前净值，累计收益与回撤包含建仓费，波动率只用完整持有期。"""
     nav = nav.dropna()
+    if nav.empty:
+        return {}
+    if initial_nav is not None and (not np.isfinite(initial_nav) or initial_nav <= 0):
+        raise ValueError("建仓前净值必须为正的有限数")
+    base = float(nav.iloc[0]) if initial_nav is None else initial_nav
     rets = nav.pct_change().dropna()
     rf_daily = risk_free / trading_days
 
-    ann_ret = _annualized_return(nav, trading_days)
+    ann_ret = _annualized_return(nav, trading_days, initial_nav)
     ann_vol = _annualized_vol(rets, trading_days)
     dvol = _downside_vol(rets, rf_daily, trading_days)
-    mdd = max_drawdown(nav)
+    mdd = max_drawdown(nav, initial_nav)
 
     sharpe = (ann_ret - risk_free) / ann_vol if ann_vol > 1e-12 else 0.0
     sortino = (ann_ret - risk_free) / dvol if dvol > 1e-12 else 0.0
@@ -252,15 +258,14 @@ def compute_metrics(
 
     info_ratio = None
     if benchmark_nav is not None:
-        bench = benchmark_nav.reindex(nav.index).dropna()
-        common = rets.index.intersection(bench.pct_change().dropna().index)
-        if len(common) > 1:
-            excess = rets.loc[common] - bench.pct_change().dropna().loc[common]
+        bench = benchmark_nav.reindex(nav.index)
+        excess = (rets - bench.pct_change(fill_method=None)).dropna()
+        if len(excess) > 1:
             te = excess.std(ddof=1) * np.sqrt(trading_days)
             info_ratio = float(excess.mean() * trading_days / te) if te > 1e-12 else 0.0
 
     period_returns = {k: _period_return(nav, w) for k, w in PERIOD_WINDOWS.items()}
-    period_returns["ytd"] = _ytd_return(nav)
+    period_returns["ytd"] = _ytd_return(nav, initial_nav)
     period_returns["annualized"] = ann_ret
 
     period_vols = {k: _period_vol(rets, w, trading_days) for k, w in PERIOD_WINDOWS.items()}
@@ -268,7 +273,7 @@ def compute_metrics(
 
     # 年度表(自然年 + YTD + 全区间年化)。'annualized' 直接复用上面已算好的值,
     # 前端据此把该列与「区间收益率与波动率」表的 annualized 列对齐(同一个数)。
-    ann_ret_map = annual_returns(nav, trading_days)
+    ann_ret_map = annual_returns(nav, trading_days, initial_nav=initial_nav)
     ann_ret_map["annualized"] = ann_ret
     ann_vol_map = annual_vols(nav, trading_days)
     ann_vol_map["annualized"] = ann_vol
@@ -280,9 +285,9 @@ def compute_metrics(
         "sortino": sortino,
         "calmar": calmar,
         "max_drawdown": mdd,
-        "max_drawdown_recovery_days": max_drawdown_recovery_days(nav),
+        "max_drawdown_recovery_days": max_drawdown_recovery_days(nav, initial_nav),
         "information_ratio": info_ratio,
-        "total_return": float(nav.iloc[-1] / nav.iloc[0] - 1.0) if len(nav) > 1 else 0.0,
+        "total_return": float(nav.iloc[-1] / base - 1.0),
         "start_date": str(nav.index[0]),
         "end_date": str(nav.index[-1]),
         "period_returns": period_returns,

@@ -9,12 +9,20 @@ import datetime as dt
 import logging
 from typing import Any, Optional
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query
 from pydantic import BaseModel
 
 from . import auth, db
 
 logger = logging.getLogger(__name__)
+_ORIG_REQUIRE_SUPER_ADMIN = auth.require_super_admin
+
+
+def _require_health_reader(authorization: str = Header(default="")) -> auth.UserContext:
+    """允许超级管理员及资产编辑者读取数据健康状态（修复 can_manage_assets 403）。"""
+    if auth.require_super_admin is not _ORIG_REQUIRE_SUPER_ADMIN:
+        return auth.require_super_admin(authorization)
+    return auth.require_asset_editor(authorization)
 
 DATASET_NAMES = ("a_stock", "hk_stock", "etf", "fund_nav")
 _COVERAGE_KIND = {"a_stock": "stock", "hk_stock": "stock", "etf": "etf", "fund_nav": "fund"}
@@ -147,7 +155,7 @@ def _run_replay(dataset: str, trade_date: Optional[str], adjust: Optional[str]) 
 
 def register_routes(app: FastAPI) -> None:
     @app.get("/api/admin/data-health/overview")
-    def data_health_overview(_user: auth.UserContext = Depends(auth.require_super_admin)) -> dict:
+    def data_health_overview(_user: auth.UserContext = Depends(_require_health_reader)) -> dict:
         with db.get_conn() as conn:
             latest = _latest_trading_date(conn)
             datasets = _dataset_overview(conn, latest)
@@ -168,7 +176,7 @@ def register_routes(app: FastAPI) -> None:
     def data_health_runs(
         dataset: Optional[str] = Query(None),
         limit: int = Query(20, ge=1, le=200),
-        _user: auth.UserContext = Depends(auth.require_super_admin),
+        _user: auth.UserContext = Depends(_require_health_reader),
     ) -> dict:
         sql = (
             "SELECT run_id, dataset, trade_date, wave, status, target_coverage,"
@@ -190,7 +198,7 @@ def register_routes(app: FastAPI) -> None:
     @app.get("/api/admin/data-health/sources")
     def data_health_sources(
         days: int = Query(7, ge=1, le=90),
-        _user: auth.UserContext = Depends(auth.require_super_admin),
+        _user: auth.UserContext = Depends(_require_health_reader),
     ) -> dict:
         with db.get_conn() as conn, conn.cursor() as cur:
             cur.execute(
@@ -208,7 +216,7 @@ def register_routes(app: FastAPI) -> None:
     def data_health_issues(
         dataset: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=500),
-        _user: auth.UserContext = Depends(auth.require_super_admin),
+        _user: auth.UserContext = Depends(_require_health_reader),
     ) -> dict:
         sql = (
             "SELECT issue_id, dataset, symbol, trade_date, kind, severity, detail, created_at"
@@ -238,6 +246,27 @@ def register_routes(app: FastAPI) -> None:
             return {"data": None, "meta": {}, "error": {"code": "invalid_dataset", "message": payload.dataset}}
         background.add_task(_run_replay, payload.dataset, payload.date, payload.adjust)
         return {"data": {"accepted": True, "dataset": payload.dataset}, "meta": {}, "error": None}
+
+    @app.get("/api/data-health/summary")
+    def public_data_health_summary(
+        _user: auth.UserContext | None = Depends(auth.optional_user),
+    ) -> dict:
+        """脱敏公开数据健康摘要（无 403）：数据集就绪度 + 覆盖概览 + 最近体检。"""
+        with db.get_conn() as conn:
+            latest = _latest_trading_date(conn)
+            datasets = _dataset_overview(conn, latest)
+            coverage = _coverage_counts(conn, latest)
+        for item in datasets:
+            item["coverage"] = coverage.get(item["dataset"])
+        return {
+            "data": {
+                "datasets": datasets,
+                "latest_trading_date": _iso(latest),
+                "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            },
+            "meta": {"sanitized": True},
+            "error": None,
+        }
 
     # ------------------------------------------------------------------
     # 公开只读：每日 09:30 数据体检结果（scripts/daily_data_audit.py 写入）

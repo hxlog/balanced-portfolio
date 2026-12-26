@@ -151,9 +151,24 @@ def test_etf_runner_bfq(monkeypatch: pytest.MonkeyPatch) -> None:
     assert bars[0].symbol == "510300"
 
 
-def test_fund_nav_runner_expected_count() -> None:
-    conn = FakeConn(one=(25000,))
-    assert FundNavRunner().expected_count(conn, D2) == 25000
+def test_fund_nav_uses_one_canonical_code_only_for_verified_aliases() -> None:
+    conn = FakeConn(rows=[
+        ("510300", None), ("SH510300", "510300"), ("SH510301", None),
+        ("SZ159915", "159915"), ("SZ159916", "159916"), ("SZ159916", "123456"),
+    ])
+    assert FundNavRunner().universe_on(conn, D2) == ["159915", "510300"]
+
+
+def test_fund_nav_history_does_not_consult_today_rank_or_write_nearby_dates(monkeypatch) -> None:
+    def lsjz(ch, code, **kwargs):
+        if kwargs.get("start") != D1 or kwargs.get("end") != D1:
+            return []
+        return [NavRow(code, D2, 9.9), NavRow(code, D1, 1.1, 1.2, "em_lsjz")]
+
+    monkeypatch.setattr(em, "fetch_lsjz", lsjz)
+    monkeypatch.setattr(em, "fetch_rankhandler", lambda *a, **k: pytest.fail("不应访问今日排名"))
+    rows = FundNavRunner().fetch("nav", ["510300"], D1, FakeManager(), today=D2)
+    assert [(r.fund_code, r.trade_date, r.nav) for r in rows] == [("510300", D1, 1.1)]
 
 
 def test_legacy_index_expected_count_filters_by_adjust() -> None:
@@ -181,7 +196,7 @@ def test_fund_nav_runner_rank_plus_gap_fill(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(em, "fetch_rankhandler", fake_rank)
     monkeypatch.setattr(em, "fetch_lsjz", fake_lsjz)
-    rows = FundNavRunner().fetch("nav", ["000001", "000002", "000003"], D2, FakeManager())
+    rows = FundNavRunner().fetch("nav", ["000001", "000002", "000003"], D2, FakeManager(), today=D2)
     codes = {row.fund_code for row in rows}
     assert {"000001", "000002", "000003"} <= codes
 

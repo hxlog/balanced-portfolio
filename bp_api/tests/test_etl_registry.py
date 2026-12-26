@@ -20,7 +20,7 @@ def test_p1_registry_is_valid_and_complete() -> None:
     validate_registry(REGISTRY, SOURCES)
     assert {"a_stock", "hk_stock", "etf", "fund_nav"} <= set(REGISTRY)
     for spec in REGISTRY.values():
-        assert "qfq" not in spec.adjust_modes
+        assert ("qfq" in spec.adjust_modes) == (spec.name in {"a_stock", "etf"})
         for adjust in spec.adjust_modes:
             assert spec.anchor[adjust]
             assert spec.target_time[adjust] >= spec.schedule_start[adjust]
@@ -40,11 +40,11 @@ def test_registry_rejects_missing_anchor() -> None:
         validate_registry({"a_stock": bad}, SOURCES)
 
 
-def test_registry_rejects_qfq() -> None:
+def test_registry_rejects_qfq_from_snapshot_only_source() -> None:
     bad = replace(
         REGISTRY["a_stock"],
         adjust_modes=("bfq", "qfq"),
-        anchor={"bfq": "tencent_qt", "qfq": "tencent_kline"},
+        anchor={"bfq": "tencent_qt", "qfq": "tencent_qt"},
         fallback={"bfq": (), "qfq": ()},
         schedule_start={"bfq": time(15, 15), "qfq": time(15, 15)},
         target_time={"bfq": time(15, 30), "qfq": time(16, 30)},

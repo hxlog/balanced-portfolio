@@ -37,7 +37,7 @@ else:
 
 logger = logging.getLogger(__name__)
 
-CACHE_PREFIX = "api:valuation:"
+CACHE_PREFIX = "api:valuation:published-v2:"
 CACHE_TTL_SECONDS = 60
 
 # bp_index_valuation_series.ck_series_metric 的全部合法值
@@ -85,8 +85,8 @@ def _iso(value: Any) -> str:
     return str(value)
 
 
-def _latest_as_of(rows: list[dict]) -> str:
-    """列表/详情里最新的数据截止日; 无数据时回退到今天。"""
+def _latest_as_of(rows: list[dict]) -> Optional[str]:
+    """无观测记录时不推断交易日期。"""
     candidates: list[str] = []
     for row in rows:
         if not isinstance(row, dict):
@@ -96,7 +96,7 @@ def _latest_as_of(rows: list[dict]) -> str:
             if value:
                 candidates.append(_iso(value))
                 break
-    return max(candidates) if candidates else date.today().isoformat()
+    return max(candidates, default=None)
 
 
 def _cache_key(kind: str, **params: Any) -> str:
@@ -116,7 +116,7 @@ def _get_cached(key: str) -> Optional[dict]:
     return None
 
 
-def _envelope(data: Any, *, as_of: str, rows: int, **extra: Any) -> dict:
+def _envelope(data: Any, *, as_of: Optional[str], rows: int, **extra: Any) -> dict:
     return _api_safe({
         "data": data,
         "meta": {"as_of": as_of, "rows": rows, "cached": False, **extra},
@@ -127,7 +127,11 @@ def _history_stats(detail: dict, metric: str, window: str) -> Optional[dict]:
     """区间统计直接取详情里的预计算分位, 不在请求路径重算。"""
     field = _STATS_FIELD.get(metric)
     stats = detail.get(field) if field else None
-    if isinstance(stats, dict):
+    if (
+        isinstance(stats, dict)
+        and stats.get("metric", metric) == metric
+        and stats.get("window_key", "5y") == window
+    ):
         return stats
     percentiles = detail.get("percentiles")
     if isinstance(percentiles, list):
@@ -157,18 +161,24 @@ _MVI_RANGE_KEYS = ("1y", "3y", "5y", "10y", "all")
 
 
 def register_routes(app: FastAPI) -> None:
+    valuation_token_dep = auth.require_api_token("valuation")
 
-    # POST-REDESIGN: /api/v1 快速只读端点（首页估值页 / MVI 卡）。
-    # 与 /api/v1 public_api 的 API token 端点不同：这些是页面公开数据，走
-    # optional_user（匿名可读），由 Next rewrite 直接代理；gzip/TTL 由 root 的
-    # FastAPI 中间件统一接入，本模块只保证 SQL 走小表/快照表。
+    # /api/v1/* 对外数据端点必须通过 API Token 鉴权（禁止未授权批量抓取）。
+    @app.get("/api/valuation/snapshot")
+    def dashboard_snapshot(
+        window: WindowKey = Query("5y"),
+        _user: auth.UserContext | None = Depends(auth.optional_user),
+    ) -> dict:
+        """For server-rendered pages and the browser gateway, never accepts a client token."""
+        return valuation_indices_fast(window=window, metric="pe_ttm", limit=None, offset=0, _token={})
+
     @app.get("/api/v1/valuation/indices")
     def valuation_indices_fast(
         window: WindowKey = Query("5y", description="分位窗口"),
         metric: str = Query("pe_ttm", description="兼容参数（4 指标始终全部返回）"),
         limit: Optional[int] = Query(None, ge=1, le=1000, description="可选分页；默认全部"),
         offset: int = Query(0, ge=0),
-        _user: auth.UserContext | None = Depends(auth.optional_user),
+        _token: dict = Depends(valuation_token_dep),
     ) -> dict:
         """读 bp_index_valuation_latest 快照：全部跟踪指数 4 指标当前值/分位/涨跌（<50ms）。"""
         key = _cache_key(
@@ -203,72 +213,75 @@ def register_routes(app: FastAPI) -> None:
         cache.set_json(key, payload, ttl_seconds=CACHE_TTL_SECONDS)
         return payload
 
-    @app.get("/api/v1/market/mvi")
-    def market_mvi(
-        range: str = Query("5y", description="1y/3y/5y/10y/all"),
+    @app.get("/api/valuation/published-mvi")
+    def published_mvi(
+        range: WindowKey = Query("3y"),
+        index: Optional[str] = Query(None),
         _user: auth.UserContext | None = Depends(auth.optional_user),
     ) -> dict:
-        """MVI 最新值 + 区间周频序列 + 因子贡献（读 bp_market_valuation_index）。"""
-        range_key = range if range in _MVI_RANGE_KEYS else "5y"
-        key = _cache_key("v1_mvi", range=range_key)
-        hit = _get_cached(key)
-        if hit is not None:
-            return hit
+        """Uncached. A revoked model must disappear from both scores and overlays."""
+        if index is not None and index not in _MVI_OVERLAY_CODES:
+            raise HTTPException(404, "index_not_supported")
         with db.get_conn() as conn:
-            data = repositories_valuation.get_market_valuation_index_range(
-                conn, range_key=range_key
+            result = (
+                repositories_valuation.get_market_mvi_overlay(conn, index, range_key=range)
+                if index
+                else repositories_valuation.get_market_valuation_index_range(conn, range_key=range)
             )
-        latest = data.get("latest") or {}
-        history = data.get("history") or []
-        payload = _envelope(
-            {"latest": latest, "history": history},
-            as_of=latest.get("as_of"),
-            rows=len(history),
-            range=range_key,
+        validation = result.get("validation")
+        latest = result.get("latest")
+        history = result.get("mvi" if index else "history") or []
+        version = latest.get("method_version") if isinstance(latest, dict) else None
+        if not (
+            version
+            and isinstance(validation, dict)
+            and validation.get("passed") is True
+            and validation.get("method_version") == version
+            and history
+            and all(item.get("method_version") == version for item in history)
+        ):
+            return _envelope(
+                {"latest": None, "history": [], "validation": None, "overlay": None},
+                as_of=None, rows=0, range=range,
+            )
+        overlay = None
+        if index:
+            overlay = {key: result.get(key) for key in (
+                "index_code", "name", "series", "coverage_start", "coverage_end", "missing", "reason",
+            )}
+        return _envelope(
+            {"latest": latest, "history": history, "validation": validation, "overlay": overlay},
+            as_of=latest["as_of"], rows=len(history), range=range,
         )
-        cache.set_json(key, payload, ttl_seconds=CACHE_TTL_SECONDS)
-        return payload
+
+    @app.get("/api/v1/market/mvi")
+    def market_mvi(
+        range: WindowKey = Query("5y"),
+        _token: dict = Depends(valuation_token_dep),
+    ) -> dict:
+        return published_mvi(range=range, index=None, _user=None)
 
     @app.get("/api/v1/market/mvi/overlay")
     def market_mvi_overlay(
-        index: str = Query("000300", description="000300/000510/000016/000985"),
-        range: str = Query("5y", description="1y/3y/5y/10y/all"),
-        _user: auth.UserContext | None = Depends(auth.optional_user),
+        index: str = Query("000300"),
+        range: WindowKey = Query("5y"),
+        _token: dict = Depends(valuation_token_dep),
     ) -> dict:
-        """MVI 周频序列 + 指定指数收盘价序列（双轴 overlay；无价格返回空+reason，不造数）。"""
-        code = str(index or "").strip()
-        if code not in _MVI_OVERLAY_CODES:
-            raise HTTPException(404, "index_not_supported")
-        range_key = range if range in _MVI_RANGE_KEYS else "5y"
-        key = _cache_key("v1_mvi_overlay", index=code, range=range_key)
-        hit = _get_cached(key)
-        if hit is not None:
-            return hit
-        with db.get_conn() as conn:
-            # 参数名必须与 repositories_valuation.get_market_mvi_overlay 的
-            # range_key 一致；写成 range= 会抛 TypeError -> 500（overlay 一直失败）。
-            data = repositories_valuation.get_market_mvi_overlay(
-                conn, code, range_key=range_key
-            )
-        series = data.get("series") or []
-        as_of = None
-        if series:
-            as_of = _iso(series[-1].get("trade_date"))
-        elif data.get("mvi_end"):
-            as_of = data["mvi_end"]
-        # P2：无价格且无 MVI 时不得用 date.today() 伪造 as_of（会让前端误以为数据
-        # 更新到今天）；如实返回 None，由 missing/reason 表达「无数据」。
-        payload = _envelope(
+        body = published_mvi(range=range, index=index, _user=None)["data"]
+        overlay = body["overlay"] or {
+            "index_code": index, "series": [], "missing": True, "reason": "no_published_model",
+        }
+        data = {**overlay, "mvi": body["history"], "validation": body["validation"], "range": range}
+        series = overlay.get("series") or []
+        return _envelope(
             data,
-            as_of=as_of,
+            as_of=_latest_as_of(series) or _latest_as_of(body["history"]),
             rows=len(series),
-            range=range_key,
+            range=range,
             source="bp_index_quote_daily",
-            missing=bool(data.get("missing")),
-            reason=data.get("reason"),
+            missing=overlay["missing"],
+            reason=overlay["reason"],
         )
-        cache.set_json(key, payload, ttl_seconds=CACHE_TTL_SECONDS)
-        return payload
 
     # 静态路径必须先于 /{code} 注册, 否则 "overview"/"indices" 会被当成代码。
     @app.get("/api/valuation/overview")
@@ -285,10 +298,6 @@ def register_routes(app: FastAPI) -> None:
             proxies = repositories_valuation.get_broad_proxies(
                 conn, _BROAD_PROXY_CODES, window
             )
-            try:
-                mvi = repositories_valuation.get_market_valuation_index(conn)
-            except Exception:  # noqa: BLE001
-                mvi = {"latest": None, "history": []}
         payload = _envelope(
             rows,
             as_of=_latest_as_of(rows),
@@ -296,7 +305,6 @@ def register_routes(app: FastAPI) -> None:
             window=window,
             proxies=proxies,
             proxy_codes=list(_BROAD_PROXY_CODES),
-            mvi=mvi,
         )
         cache.set_json(key, payload, ttl_seconds=CACHE_TTL_SECONDS)
         return payload
@@ -433,6 +441,35 @@ def register_routes(app: FastAPI) -> None:
         cache.set_json(key, payload, ttl_seconds=CACHE_TTL_SECONDS)
         return payload
 
+    @app.get("/api/valuation/{code}/bands")
+    def valuation_bands(
+        code: str,
+        window: WindowKey = Query("5y"),
+        _user: auth.UserContext | None = Depends(auth.optional_user),
+    ) -> dict:
+        key = _cache_key("bands", code=code, window=window)
+        hit = _get_cached(key)
+        if hit is not None:
+            return hit
+        with db.get_conn() as conn:
+            detail = repositories_valuation.get_index_detail(conn, code)
+            if detail is None:
+                raise HTTPException(404, "index_not_found")
+            rows = repositories_valuation.get_index_band_series(
+                conn, code, window, detail.get("calc_src"), detail.get("trade_date"),
+            )
+        stats = {
+            metric: _history_stats(detail, metric, window) for metric in _STATS_FIELD
+        }
+        limit = repositories_valuation.BAND_POINT_LIMIT
+        payload = _envelope(
+            {"series": rows[-limit:], "stats": stats},
+            as_of=_latest_as_of(rows), rows=min(len(rows), limit), window=window,
+            index_code=code, truncated=len(rows) > limit,
+        )
+        cache.set_json(key, payload, ttl_seconds=CACHE_TTL_SECONDS)
+        return payload
+
     @app.get("/api/valuation/{code}/history")
     def valuation_history(
         code: str,
@@ -451,6 +488,16 @@ def register_routes(app: FastAPI) -> None:
             series = repositories_valuation.get_index_history(
                 conn, code, metric, window
             )
+            if series:
+                prices = repositories_valuation.get_index_price_series(
+                    conn, code, years=50 if window == "all" else int(window[:-1]) + 1,
+                )
+                if prices:
+                    by_date = {_iso(p["trade_date"]): p["close"] for p in prices}
+                    series = [
+                        {**row, "close": by_date.get(_iso(row["trade_date"]))}
+                        for row in series
+                    ]
         payload = _envelope(
             {"series": series, "stats": _history_stats(detail, metric, window)},
             as_of=_latest_as_of(series) if series else _latest_as_of([detail]),
@@ -466,7 +513,7 @@ def register_routes(app: FastAPI) -> None:
         code: str,
         metric: SeriesMetric = Query("pe_ttm", description="估值指标"),
         window: WindowKey = Query("5y", description="分位窗口"),
-        _user: auth.UserContext | None = Depends(auth.optional_user),
+        _token: dict = Depends(valuation_token_dep),
     ) -> dict:
-        """v1 别名：前端估值带历史序列的新接口兜底口（与 legacy 同实现/同缓存）。"""
-        return valuation_history(code=code, metric=metric, window=window, _user=_user)
+        """v1 别名：估值带历史序列（受 API Token 鉴权保护）。"""
+        return valuation_history(code=code, metric=metric, window=window, _user=None)

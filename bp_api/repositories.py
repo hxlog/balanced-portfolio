@@ -15,13 +15,14 @@ from decimal import Decimal, ROUND_HALF_UP
 from types import SimpleNamespace
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 import psycopg
 from psycopg.types.json import Json
 
 from .quant.attribution import compute_attribution
-from .quant.backtest import BacktestResult, run_backtest
-from .quant.coverage import compute_coverage
+from .quant.backtest import BacktestResult, BenchmarkPortfolio, benchmark_path, run_backtest
+from .quant.coverage import compute_coverage, valid_prices
 from .quant.metrics import compute_metrics
 from .quant.optimizer import build_quadrant_assets
 from .schemas import CreatePortfolioIn, UpdatePortfolioIn
@@ -31,6 +32,32 @@ from . import cache, tasking
 logger = logging.getLogger(__name__)
 
 STALE_TOLERANCE_DAYS = 10  # 某资产相对最新滞后超过该交易日数 → 视为停更并报错
+DEFAULT_RISK_FREE_RATE = 0.015
+
+
+def get_default_risk_free_rate(conn: Optional[psycopg.Connection] = None) -> float:
+    """从 bp_admin_settings['default_risk_free_rate'] 读取全站默认无风险利率；缺失时回退 0.015。"""
+    if conn is None:
+        return DEFAULT_RISK_FREE_RATE
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT value FROM bp_admin_settings WHERE key = 'default_risk_free_rate' LIMIT 1"
+            )
+            row = cur.fetchone()
+    except Exception:  # noqa: BLE001 - 测试桩或未迁移库无此表时安全回退
+        return DEFAULT_RISK_FREE_RATE
+    if not row or row[0] is None:
+        return DEFAULT_RISK_FREE_RATE
+    raw = row[0]
+    val = raw.get("rate") if isinstance(raw, dict) else raw
+    try:
+        rf = float(val)
+    except (TypeError, ValueError):
+        return DEFAULT_RISK_FREE_RATE
+    if not math.isfinite(rf) or rf < 0.0 or rf > 0.2:
+        return DEFAULT_RISK_FREE_RATE
+    return rf
 
 
 def _json_safe(obj):
@@ -88,6 +115,19 @@ def _step_label(method: str, idx: int) -> str:
     return f"步骤 {idx + 2}/6：回测 {METHOD_LABELS_CN.get(method, method)}"
 
 
+def _backtest_metrics(result: BacktestResult, risk_free: float, trading_days: int) -> dict:
+    """单进程和多进程用同一建仓前净值核算策略、买入持有及对照。"""
+    bench = result.nav["benchmark_nav"]
+    portfolio = compute_metrics(result.nav["nav"], bench, risk_free, trading_days, initial_nav=1.0)
+    portfolio["buy_hold_metrics"] = compute_metrics(
+        result.buy_hold_nav, None, risk_free, trading_days, initial_nav=1.0,
+    )
+    return {
+        "portfolio": portfolio,
+        "benchmark": compute_metrics(bench, None, risk_free, trading_days, initial_nav=1.0),
+    }
+
+
 def _compute_method_job(args) -> tuple[str, tuple[BacktestResult, dict], float]:
     (
         method,
@@ -124,12 +164,7 @@ def _compute_method_job(args) -> tuple[str, tuple[BacktestResult, dict], float]:
         trading_days=trading_days,
         user_start=start_date,
     )
-    nav_series = result.nav["nav"]
-    bench_series = result.nav["benchmark_nav"]
-    metrics = {
-        "portfolio": compute_metrics(nav_series, bench_series, risk_free_rate, trading_days),
-        "benchmark": compute_metrics(bench_series, None, risk_free_rate, trading_days),
-    }
+    metrics = _backtest_metrics(result, risk_free_rate, trading_days)
     return method, (result, metrics), time.perf_counter() - t0
 
 # 候选基准注册表: legs = [(权重, symbol, source), ...]; 多腿为按日再平衡的组合基准
@@ -564,7 +599,9 @@ def _read_def(conn: psycopg.Connection, pid: int) -> PortfolioDef:
         max_weight=float(r[8]) if r[8] is not None else None,
         rebalance_band=float(r[9]), is_demo=r[10],
         owner_user_id=r[11],
-        risk_free_rate=float(r[12] or 0),
+        risk_free_rate=(
+            float(r[12]) if r[12] is not None else get_default_risk_free_rate(conn)
+        ),
         fee_rate=float(r[13] or 0),
         slippage_rate=float(r[14] or 0),
         stamp_duty_rate=float(r[15] or 0),
@@ -602,6 +639,11 @@ def count_unique_assets(assets: list) -> int:
 
 def create_portfolio(conn: psycopg.Connection, data: CreatePortfolioIn, owner_user_id: Optional[int] = None) -> int:
     bkey = _resolve_benchmark_key(data.benchmark_key)
+    rf = (
+        data.risk_free_rate
+        if data.risk_free_rate is not None
+        else get_default_risk_free_rate(conn)
+    )
     with conn.cursor() as cur:
         cur.execute(
             """INSERT INTO bp_portfolio
@@ -611,7 +653,7 @@ def create_portfolio(conn: psycopg.Connection, data: CreatePortfolioIn, owner_us
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'running')
                RETURNING portfolio_id""",
             (data.name, data.description, data.method, data.ratio, data.lookback_days, data.start_date,
-             bkey, data.max_weight, data.rebalance_band, data.risk_free_rate or 0.0,
+             bkey, data.max_weight, data.rebalance_band, rf,
              data.fee_rate, data.slippage_rate, data.stamp_duty_rate, owner_user_id, owner_user_id, owner_user_id),
         )
         pid = cur.fetchone()[0]
@@ -623,6 +665,11 @@ def update_portfolio(
     conn: psycopg.Connection, pid: int, data: UpdatePortfolioIn, updater_user_id: Optional[int] = None
 ) -> None:
     bkey = _resolve_benchmark_key(data.benchmark_key)
+    rf = (
+        data.risk_free_rate
+        if data.risk_free_rate is not None
+        else get_default_risk_free_rate(conn)
+    )
     with conn.cursor() as cur:
         cur.execute(
             """UPDATE bp_portfolio SET
@@ -634,7 +681,7 @@ def update_portfolio(
                WHERE portfolio_id=%s""",
             (data.name, data.description, data.method, data.ratio, data.lookback_days, data.start_date,
              bkey, data.max_weight, data.rebalance_band,
-             data.risk_free_rate or 0.0, data.fee_rate, data.slippage_rate, data.stamp_duty_rate,
+             rf, data.fee_rate, data.slippage_rate, data.stamp_duty_rate,
              updater_user_id, pid),
         )
         if cur.rowcount == 0:
@@ -659,7 +706,11 @@ def diff_payload(pdef, payload) -> set[str]:
         "benchmark_key": _resolve_benchmark_key(payload.benchmark_key),
         "max_weight": _r4(payload.max_weight),
         "rebalance_band": _r4(payload.rebalance_band),
-        "risk_free_rate": _r4(payload.risk_free_rate),
+        "risk_free_rate": _r4(
+            payload.risk_free_rate
+            if payload.risk_free_rate is not None
+            else pdef.risk_free_rate
+        ),
         "fee_rate": _r4(payload.fee_rate),
         "slippage_rate": _r4(payload.slippage_rate),
         "stamp_duty_rate": _r4(payload.stamp_duty_rate),
@@ -679,6 +730,11 @@ def update_portfolio_def_only(
 ) -> None:
     """只更新组合定义与资产, 不改 status、不触发回测。列集与 update_portfolio 对齐
     (updated_by 同 COALESCE 审计口径, user_id 缺省时保留原值)。"""
+    rf = (
+        payload.risk_free_rate
+        if payload.risk_free_rate is not None
+        else get_default_risk_free_rate(conn)
+    )
     with conn.cursor() as cur:
         cur.execute(
             """UPDATE bp_portfolio
@@ -690,7 +746,7 @@ def update_portfolio_def_only(
             (payload.name, payload.description, payload.method, payload.ratio,
              payload.lookback_days, payload.start_date,
              _resolve_benchmark_key(payload.benchmark_key),
-             payload.max_weight, payload.rebalance_band, payload.risk_free_rate,
+             payload.max_weight, payload.rebalance_band, rf,
              payload.fee_rate, payload.slippage_rate, payload.stamp_duty_rate,
              updater_user_id, pid),
         )
@@ -880,10 +936,20 @@ def reorder_portfolios(
 # 回测编排
 # ---------------------------------------------------------------------
 def run_and_save(
-    conn: psycopg.Connection, pid: int, settings: ApiSettings, task_id: Optional[str] = None
+    conn: psycopg.Connection,
+    pid: int,
+    settings: ApiSettings,
+    task_id: Optional[str] = None,
+    default_risk_free: Optional[float] = None,
 ) -> None:
     """对已存在的组合执行回测并落库; 预计算全部 4 种方法; 失败则置 status=error。"""
     pdef = _read_def(conn, pid)
+    if pdef.risk_free_rate is None:
+        pdef.risk_free_rate = (
+            default_risk_free
+            if default_risk_free is not None
+            else get_default_risk_free_rate(conn)
+        )
     try:
         task_total = TASK_TOTAL_STEPS
         tasking.update_progress(conn, task_id, 1, task_total, "步骤 1/6：加载行情数据与组合参数")
@@ -903,10 +969,12 @@ def run_and_save(
         coverage = _compute_coverage(pdef, prices, settings, eff)
         # 预计算候选基准净值(method 无关, 用默认方法的 nav 日期)
         dates = list(computed[default_method][0].nav.index)
-        bench_navs = _compute_benchmark_navs(conn, dates)
+        bench_navs = _compute_benchmark_navs(
+            conn, dates, pdef.fee_rate + pdef.slippage_rate, pdef.stamp_duty_rate,
+        )
 
         # 绩效归因复用资料: 资产日收益 + 名称/象限映射
-        asset_returns = prices.pct_change()
+        asset_returns = valid_prices(prices).ffill().pct_change(fill_method=None)
         name_map = {asset_key(a["symbol"], a["source"]): (a["display_name"] or a["symbol"]) for a in pdef.assets}
         quad_map = _asset_quadrants(pdef.assets)
 
@@ -1069,13 +1137,8 @@ def _compute(
     bench_adjusts = _primary_adjusts(
         conn, [(sym, src) for _w, sym, src in bench_legs]
     )
-    bench = _compose_benchmark_series(
-        bench_legs,
-        lambda sym, src: _load_series(
-            conn, sym, src, bench_adjusts.get((sym, src), "bfq")
-        ),
-    )
-    if bench.empty:
+    bench = _load_benchmark_legs(conn, bench_legs, bench_adjusts)
+    if bench is None:
         raise ValueError(f"配置基准 {BENCHMARKS[bkey]['name']} 无清洗数据")
 
     method_base = {m: i * 100 + 1 for i, m in enumerate(BACKTEST_METHODS)}
@@ -1103,12 +1166,7 @@ def _compute(
             trading_days=settings.trading_days, user_start=pdef.start_date,
             progress_cb=cb,
         )
-        nav_series = result.nav["nav"]
-        bench_series = result.nav["benchmark_nav"]
-        metrics = {
-            "portfolio": compute_metrics(nav_series, bench_series, pdef.risk_free_rate, settings.trading_days),
-            "benchmark": compute_metrics(bench_series, None, pdef.risk_free_rate, settings.trading_days),
-        }
+        metrics = _backtest_metrics(result, pdef.risk_free_rate, settings.trading_days)
         elapsed = time.perf_counter() - t0
         if progress_cb:
             progress_cb(method_base[method] + 99, 402, f"{step} 完成，用时 {elapsed:.1f}s")
@@ -1163,29 +1221,35 @@ def _compute(
     return out, prices
 
 
-def _compute_benchmark_navs(conn: psycopg.Connection, dates: list) -> dict[str, pd.DataFrame]:
-    """在给定交易日序列上计算每个候选基准的单位净值(起点=1.0)。"""
-    idx = pd.Index(dates)
+def _load_benchmark_legs(conn, legs: list, adjusts: dict) -> Optional[BenchmarkPortfolio]:
+    series = []
+    for _, sym, src in legs:
+        prices = _load_series(conn, sym, src, adjusts.get((sym, src), "bfq"))
+        if prices.empty:
+            return None
+        series.append(prices)
+    return BenchmarkPortfolio(
+        pd.concat(series, axis=1, ignore_index=True),
+        np.asarray([weight for weight, _, _ in legs], dtype=float),
+    )
+
+
+def _compute_benchmark_navs(
+    conn: psycopg.Connection, dates: list, buy_rate: float = 0.0, stamp_rate: float = 0.0,
+) -> dict[str, pd.DataFrame]:
+    """按各腿真实交易日和组合费率计算，不向首个可交易日之前倒填。"""
     out: dict[str, pd.DataFrame] = {}
     bench_adjusts = _primary_adjusts(
         conn,
         [(sym, src) for spec in BENCHMARKS.values() for _w, sym, src in spec["legs"]],
     )
     for key, spec in BENCHMARKS.items():
-        total_ret = pd.Series(0.0, index=idx)
-        ok = True
-        for w, sym, src in spec["legs"]:
-            s = _load_series(conn, sym, src, bench_adjusts.get((sym, src), "bfq"))
-            if s.empty:
-                ok = False
-                break
-            close = s.reindex(idx).ffill().bfill()
-            total_ret = total_ret.add(close.pct_change().fillna(0.0) * w, fill_value=0.0)
-        if not ok:
+        benchmark = _load_benchmark_legs(conn, spec["legs"], bench_adjusts)
+        if benchmark is None:
             continue
-        total_ret.iloc[0] = 0.0
-        nav = (1.0 + total_ret).cumprod()
-        out[key] = pd.DataFrame({"nav": nav, "ret": total_ret})
+        series = benchmark_path(benchmark, dates, buy_rate, stamp_rate)
+        if not series.empty:
+            out[key] = series
     return out
 
 
@@ -1647,15 +1711,14 @@ def get_result(
     if nav:
         pser = pd.Series({r["trade_date"]: r["nav"] for r in nav}).sort_index()
         if "portfolio" in metrics:
-            metrics["portfolio"]["max_drawdown_recovery_days"] = _mdd_days(pser)
+            metrics["portfolio"]["max_drawdown_recovery_days"] = _mdd_days(pser, initial_nav=1.0)
     if bench_map:
         bser = pd.Series({d: v[0] for d, v in bench_map.items()}).sort_index()
         # 即时重算 benchmark 指标
-        metrics["benchmark"] = _cm(bser, None, pdef.risk_free_rate)
-        metrics["benchmark"]["max_drawdown_recovery_days"] = _mdd_days(bser)
+        metrics["benchmark"] = _cm(bser, None, pdef.risk_free_rate, initial_nav=1.0)
         # 用选中基准即时重算组合信息比率(跟随 dashboard 基准选择)
         if nav:
-            remetrics = _cm(pser, bser, pdef.risk_free_rate)
+            remetrics = _cm(pser, bser, pdef.risk_free_rate, initial_nav=1.0)
             if "portfolio" in metrics:
                 metrics["portfolio"]["information_ratio"] = remetrics.get("information_ratio")
 

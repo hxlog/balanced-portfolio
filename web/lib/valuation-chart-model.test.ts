@@ -8,7 +8,12 @@ import {
   buildValuationPriceOption,
   buildMviTrendOption,
   constituentPieSlices,
+  dailyLast,
   dividendPoints,
+  industryHeatmap,
+  matrixPoints,
+  scaleColor,
+  histogramSeries,
   dividendQuadrant,
   isoWeekKey,
   isDividendRow,
@@ -176,12 +181,12 @@ describe("四象限与分位", () => {
     expect(dividendQuadrant(50, 50)).toBe("rich_high_yield");
   });
 
-  it("zoneOfMvi 与后端 compute_mvi.py 阈值一致", () => {
-    expect(zoneOfMvi(19.99)).toBe("极度低估");
-    expect(zoneOfMvi(20)).toBe("低估");
-    expect(zoneOfMvi(40)).toBe("合理");
-    expect(zoneOfMvi(60)).toBe("高估");
-    expect(zoneOfMvi(80)).toBe("极度高估");
+  it("zoneOfMvi 表示机会强弱：MVI 越高机会越强", () => {
+    expect(zoneOfMvi(19.99)).toBe("机会很弱");
+    expect(zoneOfMvi(20)).toBe("机会偏弱");
+    expect(zoneOfMvi(40)).toBe("中性");
+    expect(zoneOfMvi(60)).toBe("机会较强");
+    expect(zoneOfMvi(80)).toBe("机会很强");
     expect(zoneOfMvi(Number.NaN)).toBe("—");
   });
 });
@@ -208,6 +213,19 @@ describe("MVI 周频平滑", () => {
     expect(isWeekendDate("2024-01-06")).toBe(true);
     expect(isWeekendDate("2024-01-05")).toBe(false);
   });
+
+  it("日频序列不降采样：周一至周五均保留，周末脏点丢弃", () => {
+    const points: MviPoint[] = [
+      { as_of: "2024-01-01", mvi: 30, risk: 60 },
+      { as_of: "2024-01-02", mvi: 31, risk: 60 },
+      { as_of: "2024-01-03", mvi: 32, risk: 61 },
+      { as_of: "2024-01-06", mvi: 99, risk: 99 },
+      { as_of: "2024-01-08", mvi: 33, risk: 62 },
+    ];
+    expect(dailyLast(points).map((point) => point.as_of)).toEqual([
+      "2024-01-01", "2024-01-02", "2024-01-03", "2024-01-08",
+    ]);
+  });
 });
 
 describe("ECharts option 构造", () => {
@@ -223,15 +241,15 @@ describe("ECharts option 构造", () => {
     const series = (option.series as Array<Record<string, unknown>>)[0];
     expect((option.yAxis as Record<string, unknown>).min).toBe(0);
     expect((option.yAxis as Record<string, unknown>).max).toBe(100);
-    expect((series.data as number[]).length).toBe(2); // 周末点丢弃
+    expect(series.data).toEqual([20, 35, 42]); // 仅剔除周末点，不再按周降采样
     expect((series.markArea as Record<string, unknown[]>).data).toHaveLength(5);
     const formatter = (option.tooltip as Record<string, unknown>).formatter as (
       params: Array<{ dataIndex: number }>,
     ) => string;
-    const text = formatter([{ dataIndex: 1 }]);
+    const text = formatter([{ dataIndex: 2 }]);
     expect(text).toContain("2024-01-10");
     expect(text).toContain("MVI 42.00");
-    expect(text).toContain("合理");
+    expect(text).toContain("中性");
   });
 
   it("MVI 双轴 overlay：time 轴 + 两个 y 轴 + sky/amber 两色", () => {
@@ -250,7 +268,7 @@ describe("ECharts option 构造", () => {
     expect(series).toHaveLength(2);
     expect(series[0].yAxisIndex).toBe(0);
     expect(series[1].yAxisIndex).toBe(1);
-    expect(series[0].data).toHaveLength(2);
+    expect(series[0].data).toHaveLength(3);
     expect(series[1].data).toHaveLength(2);
     expect((series[0].lineStyle as Record<string, unknown>).color).toBe(theme.palette[0]);
     expect((series[1].lineStyle as Record<string, unknown>).color).toBe(theme.palette[2]);
@@ -259,7 +277,7 @@ describe("ECharts option 构造", () => {
 });
 
 describe("估值 × 点位双轴图", () => {
-  it("alignPriceToDates 取「≤目标日」的最后一个收盘价（周频估值对齐日频行情）", () => {
+  it("alignPriceToDates 只对齐同日收盘，休市和未发布的日期均保留空值", () => {
     const prices = [
       { trade_date: "2024-01-01", close: 100 },
       { trade_date: "2024-01-02", close: 101 },
@@ -268,7 +286,7 @@ describe("估值 × 点位双轴图", () => {
     ];
     expect(
       alignPriceToDates(["2024-01-01", "2024-01-04", "2024-01-05", "2024-01-09"], prices),
-    ).toEqual([100, 101, 105, 108]);
+    ).toEqual([100, null, 105, null]);
     // 估值首日早于行情首日 -> null（不向前填充未来价格）
     expect(alignPriceToDates(["2023-12-31", "2024-01-02"], prices)).toEqual([null, 101]);
   });
@@ -297,7 +315,7 @@ describe("估值 × 点位双轴图", () => {
     expect(series[0].yAxisIndex).toBe(0);
     expect(series[1].yAxisIndex).toBe(1);
     const markLine = series[0].markLine as Record<string, unknown>;
-    expect(markLine.data as unknown[]).toHaveLength(3);
+    expect((markLine.data as { yAxis: number }[]).map((line) => line.yAxis).sort()).toEqual([10.2, 11.7, 11.8, 13.1]);
     expect((series[0].markArea as Record<string, unknown[]>).data).toHaveLength(1);
   });
 
@@ -363,5 +381,80 @@ describe("成分股权重饼图切片", () => {
     expect(slices.map((slice) => slice.name)).toEqual(["A", "D"]);
     expect(slices.every((slice) => !slice.rest)).toBe(true);
     expect(constituentPieSlices([], true)).toEqual([]);
+  });
+});
+
+describe("估值对比口径", () => {
+  it("行业按每个指数的三年 PE、PB 各半，再取行业均值，缺项不混入其他窗口", () => {
+    const rows = [
+      row({ index_code: "A", name: "A", industry: "银行", pe_percentile_3y: 0, pb_percentile_3y: 70 }),
+      row({ index_code: "B", name: "B", industry: "银行", pe_percentile_3y: 20, pb_percentile_3y: 50 }),
+      row({ index_code: "C", name: "C", industry: "银行", pe_percentile_3y: 91, pb_percentile_3y: null }),
+      row({ index_code: "D", name: "D", industry: "食品", pe_percentile_3y: null, pb_percentile_3y: 91 }),
+    ];
+    expect(industryHeatmap(rows)).toEqual([
+      { industry: "银行", score: 35, pe: 10, pb: 60, n: 2 },
+      { industry: "食品", score: null, pe: null, pb: null, n: 0 },
+    ]);
+    expect(scaleColor(32, theme)).not.toBe(scaleColor(33, theme));
+    expect(scaleColor(0, theme)).not.toBe(scaleColor(100, theme));
+    expect(scaleColor(0, theme)).not.toBe(scaleColor(0, getChartTheme(true)));
+  });
+
+  it("红利图切换 PE 与 PB、绝对与相对，显示实际 ROE 与零股息，剔除缺失分位", () => {
+    const dividend = row({
+      name: "红利低波", index_code: "A", pe_ttm: 11.2, pe_percentile: 14,
+      dividend_yield_pct: 0, dividend_percentile: 0, roe_ttm: 6.8,
+    });
+    expect(dividendPoints([dividend], "absolute", "pe_ttm")[0]).toMatchObject({ x: 11.2, y: 0, roe: 6.8 });
+    expect(dividendPoints([dividend], "relative", "pe_ttm")[0]).toMatchObject({ x: 14, y: 0 });
+    expect(dividendPoints([dividend], "relative", "pb")[0]).toMatchObject({ x: 20, y: 0 });
+    expect(dividendPoints([{ ...dividend, pe_percentile: null }], "relative", "pe_ttm")).toEqual([]);
+  });
+
+  it("ROE × PB 矩阵不借用 PE，低 PB 高盈利得分更高，PB 分位 × 股息率有独立样本", () => {
+    const rows = [
+      row({ index_code: "A", name: "A", pe_ttm: null, pb: 1.3, roe_ttm: 13, pb_percentile: 2, dividend_yield_pct: 5 }),
+      row({ index_code: "B", name: "B", pb: 3, roe_ttm: -1, pb_percentile: 80, dividend_yield_pct: 0 }),
+      row({ index_code: "C", name: "C", pb: null, roe_ttm: 13, pb_percentile: 2, dividend_yield_pct: 5 }),
+    ];
+    const profitability = matrixPoints(rows, "roe-pb");
+    expect(profitability.map((item) => [item.x, item.y])).toEqual([[1.3, 13], [3, -1]]);
+    expect(profitability[0].score).toBeGreaterThan(profitability[1].score);
+    const income = matrixPoints(rows, "pb-dividend");
+    expect(income.map((item) => [item.x, item.y])).toEqual([[2, 5], [80, 0], [2, 5]]);
+    expect(income[0].score).toBeCloseTo(income[2].score);
+    expect(income[0].score).toBeGreaterThan(income[1].score);
+  });
+
+  it("同日悬浮显示两条系列、均值与中位数，无同日行情时不填前值", () => {
+    const option = buildValuationPriceOption({
+      series: [{ trade_date: "2026-11-26", value: 2 }, { trade_date: "2026-11-27", value: 0 }],
+      priceSeries: [{ trade_date: "2026-11-26", close: 3900 }],
+      stats: { p20: 1, p50: 2.2, p80: 3, mean: 2, sd: 0.5, sample_size: 242 },
+      metricLabel: "风险溢价", unit: "%", mode: "sd", sigma: 2, showBandArea: true, theme,
+    });
+    const lines = option.series as Array<{ name: string; data: unknown[]; markLine: { data: { yAxis: number }[] } }>;
+    expect(lines.map((s) => s.name)).toEqual(["风险溢价", "指数收盘"]);
+    expect(lines[1].data).toEqual([3900, null]);
+    expect(lines[0].markLine.data.map((line) => line.yAxis).sort()).toEqual([1, 2, 2.2, 3]);
+    const format = (option.tooltip as { formatter: (v: Array<{ dataIndex: number }>) => string }).formatter;
+    for (const part of ["2026-11-26", "2.00%", "指数收盘", "3,900", "均值", "中位数"]) {
+      expect(format([{ dataIndex: 0 }])).toContain(part);
+    }
+    const missing = format([{ dataIndex: 1 }]);
+    expect(missing).toContain("0.00%");
+    expect(missing).toContain("—");
+    expect(missing).not.toContain("3,900");
+  });
+
+  it("描述统计使用同一箱中心重叠直方图，缺箱时不补零", () => {
+    const bins = [{ bin: -0.2, count: 3 }, { bin: 0, count: 4 }];
+    const bench = [{ bin: 0, count: 0 }, { bin: -0.2, count: 7 }];
+    const result = histogramSeries(bins, bench, "沪深300", theme);
+    expect(result[1].data).toEqual([7, 0]);
+    expect(result[1].barGap).toBe("-100%");
+    expect(result[1].barWidth).toBe(result[0].barWidth);
+    expect(histogramSeries(bins, [bench[0]], "沪深300", theme)).toHaveLength(1);
   });
 });

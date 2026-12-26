@@ -61,6 +61,20 @@ def _benchmark_for(info: dict[str, Any]) -> str:
     return "HSI" if str(info.get("market") or "").upper() == "HK" else "000300"
 
 
+_QUOTE_SQL_BY_KIND = {
+    risk_quant.KIND_STOCK: (
+        "SELECT symbol, adjust, source, trade_date, close FROM bp_stock_quote_daily"
+        " WHERE symbol = ANY(%s) AND adjust IN ('bfq', 'hfq')"
+        " ORDER BY symbol, trade_date"
+    ),
+    risk_quant.KIND_ETF: (
+        "SELECT etf_code, adjust, source, trade_date, close FROM bp_etf_quote_daily"
+        " WHERE etf_code = ANY(%s) AND adjust IN ('bfq', 'hfq')"
+        " ORDER BY etf_code, trade_date"
+    ),
+}
+
+
 def _load_quote_rows(
     conn: Any, resolved: dict[str, dict[str, Any]]
 ) -> dict[tuple[str, str], list[tuple]]:
@@ -71,22 +85,15 @@ def _load_quote_rows(
         if kind in SUPPORTED_KINDS:
             grouped.setdefault(kind, []).append(info["code"])
     out: dict[tuple[str, str, str], list[tuple]] = {}
-    tables = {
-        risk_quant.KIND_STOCK: ("bp_stock_quote_daily", "symbol"),
-        risk_quant.KIND_ETF: ("bp_etf_quote_daily", "etf_code"),
-    }
     for kind, codes in grouped.items():
         unique = list(dict.fromkeys(codes))
         if not unique:
             continue
-        table, column = tables[kind]
+        sql = _QUOTE_SQL_BY_KIND.get(kind)
+        if sql is None:
+            continue
         with conn.cursor() as cur:
-            cur.execute(
-                f"SELECT {column}, adjust, source, trade_date, close FROM {table}"
-                f" WHERE {column} = ANY(%s) AND adjust IN ('bfq', 'hfq')"
-                f" ORDER BY {column}, trade_date",
-                (unique,),
-            )
+            cur.execute(sql, (unique,))
             for code, adjust, source, trade_date, close in cur.fetchall():
                 out.setdefault((kind, code, adjust), []).append((source, trade_date, close))
     return out

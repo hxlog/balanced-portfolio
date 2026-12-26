@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Optional
 
-ALLOWED_ADJUST = ("bfq", "hfq")
+ALLOWED_ADJUST = ("bfq", "hfq", "qfq")
 
 
 class AdapterError(RuntimeError):
@@ -52,12 +52,12 @@ class NavRow:
     nav: float
     acc_nav: Optional[float] = None
     source: str = ""
+    growth_pct: Optional[float] = None
+    distribution: Optional[str] = None
 
 
 def ensure_adjust(adjust: str) -> str:
-    """qfq 已停用：任何适配器收到 qfq 必须立即失败（防止口径回潮）。"""
-    if adjust == "qfq":
-        raise ValueError("qfq 已停用（76 号迁移）；只允许 bfq/hfq")
+    """校验口径名称。适配器能力与数据集组合由 registry 进一步校验。"""
     if adjust not in ALLOWED_ADJUST:
         raise ValueError(f"非法 adjust: {adjust!r}")
     return adjust

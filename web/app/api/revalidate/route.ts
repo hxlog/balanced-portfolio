@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { revalidateTag } from "next/cache";
-import { apiBase, readSessionToken } from "@/lib/session-server";
+import { apiBase, internalHeaders, readSessionToken } from "@/lib/session-server";
 import { canRevalidateTag } from "@/lib/revalidate-guard";
 
 /**
@@ -29,7 +29,7 @@ export async function POST(request: NextRequest) {
   }
   // 复用 FastAPI 鉴权链拿权威身份(role / can_manage_assets), 不由前端自称
   const res = await fetch(`${apiBase()}/api/auth/me`, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers: internalHeaders({ Authorization: `Bearer ${token}` }),
   });
   if (!res.ok) {
     return NextResponse.json({ detail: "鉴权失败" }, { status: 401 });

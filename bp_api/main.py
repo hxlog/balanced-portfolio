@@ -25,6 +25,7 @@ from . import (
     cache,
     crypto_futures as crypto_futures_api,
     db,
+    internal_guard,
     repositories as repo,
     tasking,
     tasks,
@@ -220,6 +221,9 @@ async def log_public_api_requests(request: Request, call_next):
         except Exception:  # noqa: BLE001 - 审计失败绝不阻断响应
             pass
     return response
+
+
+internal_guard.register_internal_guard(app)
 
 
 @app.get("/api/health")

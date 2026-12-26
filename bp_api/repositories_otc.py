@@ -18,6 +18,12 @@ from psycopg.types.json import Json
 from . import cache
 from .quant.otc.calendar import TradingCalendarView
 from .quant.otc.holidays import is_estimated_cn_holiday
+from bp_ingest.holidays_cn import (
+    CN_HOLIDAYS_BY_YEAR,
+    HOLIDAY_2027_SOURCE,
+    is_cn_trading_day,
+    iter_cn_trading_days,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,48 +54,36 @@ def _json_safe(obj):
 
 
 # ---------------------------------------------------------------------------
-# 交易日历
+# 交易日历（基于静态官方节假日清单 + DB bp_trading_calendar，零 akshare）
 # ---------------------------------------------------------------------------
-def _load_akshare_trading_days() -> list[date]:
-    import akshare as ak
-
-    df = ak.tool_trade_date_hist_sina()
-    col = df.columns[0]
-    days: list[date] = []
-    for v in df[col].tolist():
-        if isinstance(v, datetime):
-            days.append(v.date())
-        elif isinstance(v, date):
-            days.append(v)
-        else:
-            try:
-                days.append(date.fromisoformat(str(v)[:10]))
-            except ValueError:
-                continue
-    return sorted(set(days))
+def _static_cn_trading_days(start: date = CALENDAR_FLOOR, end: Optional[date] = None) -> list[date]:
+    """返回已知官方清单年份内的交易日列表（2019-2027 含国办发明电〔2026〕10号）。"""
+    max_year = max(CN_HOLIDAYS_BY_YEAR)
+    ceil = min(end, date(max_year, 12, 31)) if end is not None else date(max_year, 12, 31)
+    if ceil < start:
+        return []
+    return iter_cn_trading_days(start, ceil)
 
 
 def refresh_trading_calendar(conn: psycopg.Connection, years_ahead: int = CALENDAR_YEARS_AHEAD) -> dict:
-    """从 akshare 拉官方交易日 + 去周末外推补足未来, upsert 到 bp_trading_calendar。
+    """使用官方节假日清单（2019-2027）+ 预估节假日外推补足未来，upsert 到 bp_trading_calendar。
 
-    不覆盖 confidence='custom' 的行(用户手工调整优先)。
+    不覆盖 confidence='custom' 的行（用户手工调整优先）。
     """
-    official = _load_akshare_trading_days()
-    if not official:
-        raise RuntimeError("akshare 未返回交易日历")
-    official_set = set(official)
-    official_max = max(official)
-    ceil = date.today() + timedelta(days=365 * years_ahead + 5)
+    max_official_year = max(CN_HOLIDAYS_BY_YEAR)
+    official_max = date(max_official_year, 12, 31)
+    ceil = max(official_max, date.today() + timedelta(days=365 * years_ahead + 5))
 
     rows: list[tuple] = []
     d = CALENDAR_FLOOR
     n_official = n_estimated = 0
     while d <= ceil:
-        if d in official_set:
-            rows.append((MARKET, d, True, "official", None))
-            n_official += 1
-        elif d <= official_max:
-            rows.append((MARKET, d, False, "official", None))
+        if d.year in CN_HOLIDAYS_BY_YEAR:
+            is_tr = is_cn_trading_day(d)
+            note = HOLIDAY_2027_SOURCE if d.year == 2027 else None
+            rows.append((MARKET, d, is_tr, "official", note))
+            if is_tr:
+                n_official += 1
         else:
             is_tr = d.weekday() < 5 and not is_estimated_cn_holiday(d)
             rows.append((MARKET, d, is_tr, "estimated", None))
@@ -147,7 +141,7 @@ def load_calendar_view(
 ) -> TradingCalendarView:
     """构建 [start-buffer, end+buffer] 内交易日的视图, 供定价引擎使用。
 
-    DB 为空则退化到 akshare, 再退化到工作日。
+    DB 为空则退化到静态官方节假日清单 (bp_ingest/holidays_cn.py), 再退化到预估节假日。
     """
     lo = min(start, CALENDAR_FLOOR) - timedelta(days=5)
     hi = end + timedelta(days=5)
@@ -160,18 +154,14 @@ def load_calendar_view(
         days = [r[0] for r in cur.fetchall()]
     if days:
         return TradingCalendarView(days)
-    # fallback 1: akshare
-    try:
-        aks = [d for d in _load_akshare_trading_days() if lo <= d <= hi]
-        if aks:
-            return TradingCalendarView(aks)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("load_calendar_view akshare 回退失败: %s", exc)
-    # fallback 2: 工作日
+    # fallback: 静态官方清单 (2019-2027) + 预估节假日外推
     gen = []
     d = lo
     while d <= hi:
-        if d.weekday() < 5:
+        if d.year in CN_HOLIDAYS_BY_YEAR:
+            if is_cn_trading_day(d):
+                gen.append(d)
+        elif d.weekday() < 5 and not is_estimated_cn_holiday(d):
             gen.append(d)
         d += timedelta(days=1)
     return TradingCalendarView(gen)
@@ -286,20 +276,37 @@ def realized_vol_estimate(
 
 
 # ---------------------------------------------------------------------------
-# 簿记 CRUD
+# 簿记 CRUD（静态 SQL，禁止 f-string 拼接）
 # ---------------------------------------------------------------------------
-_DEAL_COLS = (
-    "deal_id, name, product_type, engine, underlying_symbol, underlying_source, terms, "
-    "is_example, owner_user_id, last_price, last_present_notional, last_greeks, last_status, last_valued_at, "
-    "last_result, created_at, updated_at"
-)
-_DEAL_COLS_D = (
-    "d.deal_id, d.name, d.product_type, d.engine, d.underlying_symbol, d.underlying_source, d.terms, "
+_SQL_LIST_DEALS_ADMIN = (
+    "SELECT d.deal_id, d.name, d.product_type, d.engine, d.underlying_symbol, d.underlying_source, d.terms, "
     "d.is_example, d.owner_user_id, d.last_price, d.last_present_notional, d.last_greeks, d.last_status, "
-    "d.last_valued_at, d.last_result, d.created_at, d.updated_at"
-)
-_DEAL_ORDER_CLAUSE = (
+    "d.last_valued_at, d.last_result, d.created_at, d.updated_at "
+    "FROM bp_otc_deal d "
+    "LEFT JOIN bp_user_otc_deal_order o ON o.deal_id = d.deal_id AND o.user_id = %s "
     "ORDER BY d.is_example DESC, COALESCE(o.display_order, 2147483647) ASC, d.deal_id DESC"
+)
+_SQL_LIST_DEALS_USER = (
+    "SELECT d.deal_id, d.name, d.product_type, d.engine, d.underlying_symbol, d.underlying_source, d.terms, "
+    "d.is_example, d.owner_user_id, d.last_price, d.last_present_notional, d.last_greeks, d.last_status, "
+    "d.last_valued_at, d.last_result, d.created_at, d.updated_at "
+    "FROM bp_otc_deal d "
+    "LEFT JOIN bp_user_otc_deal_order o ON o.deal_id = d.deal_id AND o.user_id = %s "
+    "WHERE d.is_example = TRUE OR d.owner_user_id = %s "
+    "ORDER BY d.is_example DESC, COALESCE(o.display_order, 2147483647) ASC, d.deal_id DESC"
+)
+_SQL_LIST_DEALS_ANON = (
+    "SELECT deal_id, name, product_type, engine, underlying_symbol, underlying_source, terms, "
+    "is_example, owner_user_id, last_price, last_present_notional, last_greeks, last_status, last_valued_at, "
+    "last_result, created_at, updated_at "
+    "FROM bp_otc_deal WHERE is_example = TRUE "
+    "ORDER BY is_example DESC, deal_id DESC"
+)
+_SQL_GET_DEAL = (
+    "SELECT deal_id, name, product_type, engine, underlying_symbol, underlying_source, terms, "
+    "is_example, owner_user_id, last_price, last_present_notional, last_greeks, last_status, last_valued_at, "
+    "last_result, created_at, updated_at "
+    "FROM bp_otc_deal WHERE deal_id = %s"
 )
 
 
@@ -321,29 +328,11 @@ def _row_to_deal(row) -> dict:
 def list_otc_deals(conn: psycopg.Connection, user_id: Optional[int], is_admin: bool) -> list[dict]:
     with conn.cursor() as cur:
         if is_admin and user_id is not None:
-            cur.execute(
-                f"""SELECT {_DEAL_COLS_D}
-                    FROM bp_otc_deal d
-                    LEFT JOIN bp_user_otc_deal_order o
-                      ON o.deal_id = d.deal_id AND o.user_id = %s
-                    {_DEAL_ORDER_CLAUSE}""",
-                (user_id,),
-            )
+            cur.execute(_SQL_LIST_DEALS_ADMIN, (user_id,))
         elif user_id is not None:
-            cur.execute(
-                f"""SELECT {_DEAL_COLS_D}
-                    FROM bp_otc_deal d
-                    LEFT JOIN bp_user_otc_deal_order o
-                      ON o.deal_id = d.deal_id AND o.user_id = %s
-                    WHERE d.is_example = TRUE OR d.owner_user_id = %s
-                    {_DEAL_ORDER_CLAUSE}""",
-                (user_id, user_id),
-            )
+            cur.execute(_SQL_LIST_DEALS_USER, (user_id, user_id))
         else:
-            cur.execute(
-                f"SELECT {_DEAL_COLS} FROM bp_otc_deal WHERE is_example = TRUE "
-                "ORDER BY is_example DESC, deal_id DESC"
-            )
+            cur.execute(_SQL_LIST_DEALS_ANON)
         return [_row_to_deal(r) for r in cur.fetchall()]
 
 
@@ -373,7 +362,7 @@ def reorder_otc_deals(conn: psycopg.Connection, user_id: int, ordered_ids: list[
 
 def get_otc_deal(conn: psycopg.Connection, deal_id: int) -> Optional[dict]:
     with conn.cursor() as cur:
-        cur.execute(f"SELECT {_DEAL_COLS} FROM bp_otc_deal WHERE deal_id=%s", (deal_id,))
+        cur.execute(_SQL_GET_DEAL, (deal_id,))
         row = cur.fetchone()
     if not row:
         return None
@@ -501,6 +490,25 @@ def spot_on_date(
     }
 
 
+_SQL_LATEST_CLOSES_ALL = (
+    "SELECT DISTINCT ON (q.symbol, q.source) "
+    "q.symbol, q.source, q.trade_date, q.close "
+    "FROM bp_quote_clean q "
+    "JOIN unnest(%s::text[], %s::text[]) AS k(symbol, source) "
+    "  ON k.symbol = q.symbol AND k.source = q.source "
+    "ORDER BY q.symbol, q.source, q.trade_date DESC"
+)
+_SQL_LATEST_CLOSES_ON_DATE = (
+    "SELECT DISTINCT ON (q.symbol, q.source) "
+    "q.symbol, q.source, q.trade_date, q.close "
+    "FROM bp_quote_clean q "
+    "JOIN unnest(%s::text[], %s::text[]) AS k(symbol, source) "
+    "  ON k.symbol = q.symbol AND k.source = q.source "
+    "WHERE q.trade_date <= %s "
+    "ORDER BY q.symbol, q.source, q.trade_date DESC"
+)
+
+
 def latest_closes(
     conn: psycopg.Connection,
     keys: list[tuple[str, str]],
@@ -509,8 +517,8 @@ def latest_closes(
     """批量取 (symbol, source) 在 on_date(含)之前最近交易日的清洗收盘价。
 
     返回与 `keys` **等长且顺序一致**的列表, 缺失项为 None —— 调用方可直接按位对应。
-    单条 SQL: VALUES 列表 JOIN bp_quote_clean + DISTINCT ON 取每标的最新一行,
-    避免 N 次往返。
+    单条静态 SQL: unnest JOIN bp_quote_clean + DISTINCT ON 取每标的最新一行,
+    避免 N 次往返与动态 SQL 拼接。
     """
     if not keys:
         return []
@@ -519,25 +527,14 @@ def latest_closes(
     if not pairs:
         return [None] * len(keys)
 
-    placeholders = ", ".join(["(%s, %s)"] * len(pairs))
-    params: list = []
-    for s, src in pairs:
-        params.extend([s, src])
-
-    q = (
-        "SELECT DISTINCT ON (q.symbol, q.source) "
-        "q.symbol, q.source, q.trade_date, q.close "
-        "FROM bp_quote_clean q "
-        f"JOIN (VALUES {placeholders}) AS k(symbol, source) "
-        "  ON k.symbol = q.symbol AND k.source = q.source "
-    )
-    if on_date is not None:
-        q += "WHERE q.trade_date <= %s "
-        params.append(on_date)
-    q += "ORDER BY q.symbol, q.source, q.trade_date DESC"
+    symbols = [s for s, _ in pairs]
+    sources = [src for _, src in pairs]
 
     with conn.cursor() as cur:
-        cur.execute(q, tuple(params))
+        if on_date is not None:
+            cur.execute(_SQL_LATEST_CLOSES_ON_DATE, (symbols, sources, on_date))
+        else:
+            cur.execute(_SQL_LATEST_CLOSES_ALL, (symbols, sources))
         rows = cur.fetchall()
 
     found: dict[tuple[str, str], dict] = {}

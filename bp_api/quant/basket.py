@@ -6,7 +6,7 @@
   risk_parity    等风险贡献（ERC，复用 optimizer.risk_parity_weights / Spinu CCD）
   max_sharpe     最大夏普（SLSQP + 逆波动率热启动，复用 optimizer.max_ratio_weights）
   max_sortino    最大索提诺（同上）
-  min_variance   最小方差（解析解 + 轻微 ridge；负权重截断后归一）
+  min_variance   最小方差（SLSQP 盒/单纯形约束凸二次规划，解析梯度 Σw）
   equal_weight   等权
   risk_budget    自定义风险预算（复用 optimizer.risk_budget_ccd；默认等风险贡献）
 
@@ -14,7 +14,7 @@
   - 单资产 / 仅一个有效资产 → 100% 该资产；
   - 窗口为空、只有 1 行、全部资产无有效值 → 等权兜底；
   - 奇异/零方差协方差 → optimizer._regularize_cov（收缩 + ridge）后再求解；
-  - 求解结果含 NaN/Inf → 清洗、截断负值并重新归一。
+  - 不可行上限、用户预算冲突或不收敛 → 明确报错，不冒充优化结果。
 
 回测引擎 `run_basket_backtest` 复用 `quant/backtest.py` 的再平衡语义：
   - 任一资产漂移权重偏离当日最优目标 > rebalance_band（绝对值）→ 整体回到目标；
@@ -32,9 +32,10 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
 
-from .backtest import _union_calendar
-from .coverage import available_at, effective_min_window, window_bounds
+from .backtest import _union_calendar, buy_hold_curve, can_rebalance, trade_cost
+from .coverage import available_at, effective_min_window, entry_assets, valid_prices, window_bounds
 from .metrics import compute_metrics
 from .optimizer import (
     _regularize_cov,
@@ -42,6 +43,7 @@ from .optimizer import (
     max_ratio_weights,
     risk_budget_ccd,
     risk_parity_weights,
+    weight_cap,
 )
 
 METHODS = (
@@ -54,6 +56,7 @@ METHODS = (
 )
 
 DEFAULT_TRADING_DAYS = 244
+DEFAULT_RISK_FREE = 0.015
 # 默认交易成本（与四象限组合 bp_portfolio 同量级，保证篮子回测展示扣费后净值）：
 # - 佣金 0.03%：买卖双边按换手收取；
 # - 滑点 0.10%：买卖双边按换手收取；
@@ -140,28 +143,59 @@ def _inverse_vol_weights(cov: np.ndarray) -> np.ndarray:
     return inv / inv.sum()
 
 
-def _min_variance_weights(cov: np.ndarray) -> np.ndarray:
-    """解析最小方差 w ∝ Σ⁻¹1，负权重截断后归一（长仓近似解）。"""
+def _min_variance_weights(
+    cov: np.ndarray,
+    max_weight: Optional[float] = None,
+) -> np.ndarray:
+    """长仓盒约束最小方差 QP: min_{w} 0.5 wᵀΣw  s.t. Σw_i=1, 0<=w_i<=max_w。
+
+    使用 SLSQP + 解析梯度 Σw 精确求解 KKT 最优解，替代旧版解析解后验 np.clip。
+    """
     n = cov.shape[0]
     if n == 1:
         return np.array([1.0])
-    one = np.ones(n)
-    try:
-        inv = np.linalg.inv(cov)
-    except np.linalg.LinAlgError:
-        inv = np.linalg.pinv(cov)
-    w = np.asarray(inv @ one, dtype=float)
-    denom = float(one @ w)
-    if not np.isfinite(denom) or abs(denom) <= _MIN_RIDGE:
-        return _inverse_vol_weights(cov)
-    w = w / denom
-    if not np.isfinite(w).all():
-        return _inverse_vol_weights(cov)
-    w = np.clip(w, 0.0, None)
-    total = float(w.sum())
-    if total <= _MIN_RIDGE:
-        return _inverse_vol_weights(cov)
-    return w / total
+    hi = weight_cap(n, max_weight)
+    bounds = [(0.0, hi)] * n
+    cons = [{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0), "jac": lambda w: np.ones(n)}]
+
+    def obj(w: np.ndarray) -> float:
+        return 0.5 * float(w @ cov @ w)
+
+    def grad(w: np.ndarray) -> np.ndarray:
+        return np.asarray(cov @ w, dtype=float)
+
+    x0_list = [_inverse_vol_weights(cov), _equal_weights(n)]
+    best = None
+    for x0 in x0_list:
+        x0_clipped = np.clip(x0, 0.0, hi)
+        s0 = float(x0_clipped.sum())
+        x0_init = (x0_clipped / s0) if s0 > _MIN_RIDGE else _equal_weights(n)
+        try:
+            res = minimize(
+                obj,
+                x0_init,
+                jac=grad,
+                method="SLSQP",
+                bounds=bounds,
+                constraints=cons,
+                options={"maxiter": 500, "ftol": 1e-12},
+            )
+            if (
+                res.success and np.isfinite(res.fun) and np.all(np.isfinite(res.x))
+                and abs(res.x.sum() - 1.0) < 1e-7 and res.x.max() <= hi + 1e-8
+                and res.x.min() >= -1e-8
+            ):
+                if best is None or res.fun < best.fun:
+                    best = res
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+            continue
+
+    if best is not None:
+        w = np.clip(np.asarray(best.x, dtype=float), 0.0, hi)
+        total = float(w.sum())
+        if np.isfinite(total) and total > _MIN_RIDGE:
+            return w / total
+    raise ValueError("最小方差求解未收敛")
 
 
 def _budget_vector(
@@ -192,7 +226,9 @@ def _budget_vector(
     keys = list(risk_budget.keys())
     full = np.zeros(n, dtype=float)
 
-    if labels is not None and all(kk in labels for kk in keys):
+    if labels is not None:
+        if len(set(labels)) != n or not all(kk in labels for kk in keys):
+            raise ValueError("risk_budget 必须按资产名对应真实资产")
         for kk, vv in risk_budget.items():
             full[labels.index(kk)] = float(vv)
     elif all(str(kk).lstrip("-").isdigit() for kk in keys) and all(
@@ -224,9 +260,10 @@ def optimize(
     method: str,
     *,
     lookback: int,
-    risk_free: float,
+    risk_free: float = DEFAULT_RISK_FREE,
     risk_budget: Optional[dict[str, float]] = None,
     trading_days: int = DEFAULT_TRADING_DAYS,
+    max_weight: Optional[float] = None,
 ) -> np.ndarray:
     """返回长仓权重（Σ=1），只使用传入窗口的最后 ``lookback`` 行。
 
@@ -239,29 +276,23 @@ def optimize(
     n = int(arr.shape[1])
     if n == 0:
         return np.zeros(0, dtype=float)
-    if arr.shape[0] == 0:
-        return _equal_weights(n)
-
+    weight_cap(n, max_weight)
     lb = _resolve_lookback(lookback, arr.shape[0])
     window = arr[-lb:] if lb > 0 else arr
-    if window.shape[0] == 0:
-        return _equal_weights(n)
-    if window.shape[0] < 2:
-        # 只有 1 个观测，无法估计协方差/均值：有效资产等权兜底。
-        usable_one = _usable_mask(window)
-        if int(usable_one.sum()) == 0:
-            return _equal_weights(n)
-        out = np.zeros(n, dtype=float)
-        out[usable_one] = 1.0 / int(usable_one.sum())
-        return out
-
     usable = _usable_mask(window)
+    if n == 1 and np.isfinite(window).any():
+        usable[0] = True
     k = int(usable.sum())
+    budgets = None
+    if method == "risk_budget" and risk_budget is not None:
+        budgets = _budget_vector(risk_budget, labels, usable, n)
+        weight_cap(int(np.count_nonzero(budgets)), max_weight)
     if k == 0:
         return _equal_weights(n)
-    if k == 1:
+    weight_cap(k, max_weight)
+    if k == 1 or len(window) < 2:
         out = np.zeros(n, dtype=float)
-        out[int(np.flatnonzero(usable)[0])] = 1.0
+        out[usable] = _equal_weights(k) if budgets is None else risk_budget_ccd(np.eye(k), budgets, max_weight)
         return out
 
     sub = window[:, usable]
@@ -275,27 +306,29 @@ def optimize(
     cov = np.asarray(cov, dtype=float)
     if cov.ndim == 0:
         cov = np.array([[float(cov)]])
-    cov = _regularize_cov(np.nan_to_num(cov, nan=0.0, posinf=0.0, neginf=0.0))
+    cov = _regularize_cov(
+        np.nan_to_num(cov, nan=0.0, posinf=0.0, neginf=0.0),
+        n_obs=sub.shape[0],
+    )
 
     mean = np.nan_to_num(sub.mean(axis=0), nan=0.0, posinf=0.0, neginf=0.0)
     try:
         days_per_year = max(int(trading_days), 1)
     except (TypeError, ValueError):
         days_per_year = DEFAULT_TRADING_DAYS
-    rf_daily = float(risk_free or 0.0) / days_per_year
+    rf_daily = float(DEFAULT_RISK_FREE if risk_free is None else risk_free) / days_per_year
 
     if method == "equal_weight":
         w_sub = np.ones(k, dtype=float) / k
 
     elif method == "risk_parity":
-        w_sub = risk_parity_weights(cov)
+        w_sub = risk_parity_weights(cov, max_weight=max_weight)
 
     elif method == "risk_budget":
-        budgets = _budget_vector(risk_budget, labels, usable, n)
-        w_sub = risk_budget_ccd(cov, budgets)
+        w_sub = risk_budget_ccd(cov, np.ones(k) if budgets is None else budgets, max_weight=max_weight)
 
     elif method == "min_variance":
-        w_sub = _min_variance_weights(cov)
+        w_sub = _min_variance_weights(cov, max_weight=max_weight)
 
     else:  # max_sharpe / max_sortino
         ratio = "sharpe" if method == "max_sharpe" else "sortino"
@@ -308,7 +341,7 @@ def optimize(
         mean_v = _regularize_mean(mean, rf_daily=rf_daily)
         warm = _inverse_vol_weights(cov)
         w_sub = max_ratio_weights(
-            sub_df, ratio, rf_daily, cov=cov, mean=mean_v, x0=warm
+            sub_df, ratio, rf_daily, max_weight=max_weight, cov=cov, mean=mean_v, x0=warm
         )
 
     w_sub = _clean_weights(w_sub, k)
@@ -325,7 +358,7 @@ def summarize_returns(
     returns,
     weights: np.ndarray,
     *,
-    risk_free: float = 0.0,
+    risk_free: float = DEFAULT_RISK_FREE,
     trading_days: int = DEFAULT_TRADING_DAYS,
 ) -> dict:
     """把窗口收益 × 权重合成为日收益，并复用 metrics.compute_metrics 出年化口径。"""
@@ -380,6 +413,9 @@ class BasketBacktestResult:
     end_optimal_target: dict = field(default_factory=dict)
     equal_weight_nav: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
     equal_weight_metrics: dict = field(default_factory=dict)
+    buy_hold_nav: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
+    buy_hold_metrics: dict = field(default_factory=dict)
+    attribution_summary: dict = field(default_factory=dict)
     # 交易成本：建仓日 + 再平衡日按换手扣除（占 NAV 比例）；daily_costs 供绩效归因。
     total_cost: float = 0.0
     fees: dict = field(default_factory=dict)
@@ -403,7 +439,9 @@ def _safe_dict(d: dict, ndigits: int = 10) -> dict[str, float]:
     out = _safe_numeric_dict(d, ndigits)
     if out:
         total = sum(out.values())
-        if abs(total - 1.0) > 1e-12:
+        if abs(total) <= _MIN_RIDGE:
+            return {}
+        if 1e-12 < abs(total - 1.0) < 1e-6:
             kmax = max(out, key=lambda k: abs(out[k]))
             out[kmax] += 1.0 - total
     return out
@@ -412,13 +450,13 @@ def _safe_dict(d: dict, ndigits: int = 10) -> dict[str, float]:
 def _budget_subset(
     risk_budget: Optional[dict[str, float]], available: list[str]
 ) -> Optional[dict[str, float]]:
-    """把全资产预算切到当前可用资产并归一；无可用预算时返回 None（等预算兜底）。"""
+    """切到可用资产并归一，空字典表示没有可执行的正预算。"""
     if risk_budget is None:
         return None
     sub = {k: float(risk_budget.get(k, 0.0)) for k in available}
     total = sum(sub.values())
     if total <= _MIN_RIDGE:
-        return None
+        return {}
     return {k: v / total for k, v in sub.items()}
 
 
@@ -429,8 +467,9 @@ def run_basket_backtest(
     lookback: int,
     min_window: int = 60,
     rebalance_band: float = 0.05,
-    risk_free: float = 0.0,
+    risk_free: float = DEFAULT_RISK_FREE,
     risk_budget: Optional[dict[str, float]] = None,
+    max_weight: Optional[float] = None,
     trading_days: int = DEFAULT_TRADING_DAYS,
     fee_rate: float = DEFAULT_FEE_RATE,
     slippage_rate: float = DEFAULT_SLIPPAGE_RATE,
@@ -448,9 +487,33 @@ def run_basket_backtest(
     if isinstance(user_start, datetime):
         user_start = user_start.date()
 
+    prices = valid_prices(prices)
     assets = list(prices.columns)
     if not assets:
         raise ValueError("无成分资产")
+    if method == "risk_budget" and risk_budget is not None:
+        _budget_vector(risk_budget, assets, np.ones(len(assets), dtype=bool), len(assets))
+
+    def eligible_count(names: list[str]) -> int:
+        if method != "risk_budget" or risk_budget is None:
+            return len(names)
+        return sum(float(risk_budget.get(a, 0.0)) > 0 for a in names)
+
+    # 只有曾经有真实报价、且预算为正的资产才是可配置资产；永不上市的
+    # 占位列不能把合法单资产上限误判成不可行。
+    configurable = [
+        asset
+        for asset in assets
+        if prices[asset].notna().any()
+        and (
+            method != "risk_budget"
+            or risk_budget is None
+            or float(risk_budget.get(asset, 0.0)) > 0
+        )
+    ]
+    if not configurable:
+        raise ValueError("所选资产没有任何有效报价")
+    cap = weight_cap(len(configurable), max_weight)
 
     try:
         lookback = int(lookback)
@@ -478,28 +541,33 @@ def run_basket_backtest(
 
     prices_aligned = prices.reindex(price_dates)
     # ffill(左锚)：内部缺口日收益=0、复牌日收益=真实缺口收益，不引入右锚未来数据。
-    returns_df = prices_aligned.ffill().pct_change()
+    returns_df = prices_aligned.ffill().pct_change(fill_method=None)
     real_mask = ~np.isnan(prices_aligned.values)
     cum_valid = np.cumsum(real_mask.astype(np.int64), axis=0)
 
     def available_assets(end_idx: int) -> list[str]:
         return available_at(assets, cum_valid, end_idx, lookback, min_window)
 
-    def opt(end_idx: int) -> pd.Series:
-        avail = available_assets(end_idx)
-        if not avail:
-            return pd.Series(0.0, index=assets)
+    def opt(end_idx: int, initial: Optional[list[str]] = None) -> Optional[pd.Series]:
+        avail = available_assets(end_idx) if initial is None else initial
+        budgets = _budget_subset(risk_budget, avail) if method == "risk_budget" else None
+        if eligible_count(avail) * cap < 1 - 1e-12 or budgets == {}:
+            # 当日可用资产不足以在单资产上限内满仓：保持现状，绝不卖成空仓。
+            return None
+        if budgets is not None:
+            avail = [key for key in avail if budgets[key] > 0]
+            budgets = {key: budgets[key] for key in avail}
         a, b = window_bounds(end_idx, lookback)
-        sub = returns_df.iloc[a : b + 1][avail]
-        budgets = (
-            _budget_subset(risk_budget, avail) if method == "risk_budget" else None
-        )
+        # 能进入 avail 的资产在价格窗口内每天都有真实收盘；窗口首日没有
+        # 前收盘时收益为 NaN，按零收益处理，不能把刚纳入的资产误判成不可用。
+        sub = returns_df.iloc[a : b + 1][avail].fillna(0.0)
         w_sub = optimize(
             sub,
             method,
             lookback=len(sub),
             risk_free=risk_free,
             risk_budget=budgets,
+            max_weight=max_weight,
             trading_days=trading_days,
         )
         w = pd.Series(0.0, index=assets)
@@ -510,9 +578,8 @@ def run_basket_backtest(
             w = w / total
         return w
 
-    def equal_target(end_idx: int) -> pd.Series:
+    def equal_target(avail: list[str]) -> pd.Series:
         """当前可用资产的等权目标（与优化目标同一可用集合）。"""
-        avail = available_assets(end_idx)
         w = pd.Series(0.0, index=assets)
         if not avail:
             return w
@@ -522,7 +589,7 @@ def run_basket_backtest(
         return w
 
     k_user = (
-        next((k for k, d in enumerate(price_dates) if d >= user_start), len(price_dates))
+        next((k for k, d in enumerate(price_dates) if pd.Timestamp(d).date() >= user_start), len(price_dates))
         if user_start is not None
         else 0
     )
@@ -530,7 +597,8 @@ def run_basket_backtest(
 
     k0 = None
     for k in range(start_k, len(price_dates)):
-        if available_assets(k - 1):
+        initial = entry_assets(assets, cum_valid, k, lookback, min_window)
+        if eligible_count(initial) * cap >= 1 - 1e-12:
             k0 = k
             break
     if k0 is None:
@@ -538,18 +606,22 @@ def run_basket_backtest(
 
     effective_start = price_dates[k0]
 
-    target = opt(k0 - 1)
+    initial_target = opt(k0 - 1, initial)
+    if initial_target is None:  # pragma: no cover - k0 的选择已保证可满仓
+        raise ValueError("建仓日无法在上限内构造满仓权重")
+    target = initial_target
     w_actual = target.copy()
     last_target = target
-    eq_weights = equal_target(k0 - 1)
-    eq_nav = 1.0
-    eq_rows: list[dict] = [{"trade_date": effective_start, "nav": 1.0}]
+    eq_weights = equal_target(initial).to_numpy()
 
     total_turnover = 1.0  # 建仓 0 → target
     # 建仓成本：0 → target 视作买入周转=1，计佣金+滑点（无卖出则无印花税）。
     inception_cost = 1.0 * (commission_rate + slip_rate)
     total_cost = inception_cost
     nav = max(0.0, 1.0 - inception_cost)
+    eq_nav = nav
+    eq_values = [eq_nav]
+    hold_series = buy_hold_curve(prices_aligned.iloc[k0:], target, inception_cost)
     rebalances: list[dict] = [
         {
             "trade_date": effective_start,
@@ -592,20 +664,18 @@ def run_basket_backtest(
         total = float(grown.sum())
         w_actual = grown / total if total > 0 else w_actual
 
-        target = opt(k)
+        next_target = opt(k)
+        target = w_actual.copy() if next_target is None else next_target
         dev_s = (w_actual - target).abs()
         dev = float(dev_s.max())
 
         cost_of_day = 0.0
-        if dev > band:
+        if dev > band and can_rebalance(w_actual.values, target.values, real_mask[k]):
             prev = w_actual.copy()
             delta = target - prev
-            buy_turnover = float(delta.clip(lower=0.0).sum())
-            sell_turnover = float((-delta.clip(upper=0.0)).sum())
-            turnover = buy_turnover + sell_turnover
+            turnover, cost = trade_cost(delta.values, inception_cost, stamp_rate)
             total_turnover += turnover
             # 买卖双边缴佣金+滑点；卖出单边另缴印花税（与 quant/backtest.py 同口径）。
-            cost = turnover * (commission_rate + slip_rate) + sell_turnover * stamp_rate
             if cost > 0:
                 nav *= max(0.0, 1.0 - cost)
                 port_ret = (1.0 + port_ret) * max(0.0, 1.0 - cost) - 1.0
@@ -618,7 +688,7 @@ def run_basket_backtest(
                     "reason": (
                         f"再平衡：{trigger} 实际权重 {float(prev[trigger]) * 100:.2f}% "
                         f"偏离目标 {float(target[trigger]) * 100:.2f}%"
-                        f"（{dev * 100:.2f}pp > {band * 100:.0f}pp）"
+                        f"（{dev * 100:.2f}pp > {band * 100:.2f}pp）"
                     ),
                     "target_weights": _safe_dict(target.to_dict()),
                     "prev_weights": _safe_dict(prev.to_dict()),
@@ -630,15 +700,20 @@ def run_basket_backtest(
             )
             w_actual = target.copy()
             last_target = target
-            eq_weights = equal_target(k - 1)
 
-        eq_ret = float((eq_weights * r_t).sum())
-        eq_nav *= 1.0 + eq_ret
-        eq_grown = eq_weights * (1.0 + r_t)
+        # 对照独立按自身漂移触发，先用旧份额结算，再按同一规则成交和扣费。
+        eq_grown = eq_weights * (1.0 + r_t.to_numpy())
         eq_total = float(eq_grown.sum())
-        if eq_total > 0:
-            eq_weights = eq_grown / eq_total
-        eq_rows.append({"trade_date": day, "nav": float(eq_nav)})
+        eq_nav *= eq_total
+        eq_weights = eq_grown / eq_total
+        eq_available = available_assets(k)
+        eq_target = equal_target(eq_available).to_numpy() if eq_available else eq_weights
+        eq_delta = eq_target - eq_weights
+        if np.max(np.abs(eq_delta)) > band and can_rebalance(eq_weights, eq_target, real_mask[k]):
+            _, eq_cost = trade_cost(eq_delta, inception_cost, stamp_rate)
+            eq_nav *= 1.0 - eq_cost
+            eq_weights = eq_target
+        eq_values.append(float(eq_nav))
         rows.append({"trade_date": day, "nav": float(nav), "ret": float(port_ret)})
         cost_list.append(float(cost_of_day))
 
@@ -652,35 +727,25 @@ def run_basket_backtest(
     daily_costs = pd.Series(cost_list, index=price_dates[k0:], dtype="float64")
 
     nav_series = nav_df["nav"]
-    metrics = compute_metrics(nav_series, None, risk_free, trading_days)
-    eq_series = (
-        pd.DataFrame(eq_rows).set_index("trade_date")["nav"].astype(float)
-        if eq_rows else pd.Series(dtype=float)
-    )
-    eq_metrics = compute_metrics(eq_series, None, risk_free, trading_days) if len(eq_series) > 1 else {}
+    metrics = compute_metrics(nav_series, None, risk_free, trading_days, initial_nav=1.0)
+    eq_series = pd.Series(eq_values, index=nav_series.index, name="nav")
+    eq_metrics = compute_metrics(eq_series, None, risk_free, trading_days, initial_nav=1.0)
+    hold_metrics = compute_metrics(hold_series, None, risk_free, trading_days, initial_nav=1.0)
 
     # 逐资产贡献（Carino 链接，复用既有归因实现；无基准，β/系统性桶置 0）。
-    try:
-        from .attribution import compute_attribution
+    from .attribution import compute_attribution
 
-        attribution = compute_attribution(
-            daily_weights,
-            returns_df,
-            None,
-            nav_series,
-            [{"trade_date": rb["trade_date"], "reason": rb["reason"]} for rb in rebalances],
-            daily_costs=daily_costs,
-        )
-        contributions = attribution.get("assets", [])
-    except Exception:  # noqa: BLE001 - 归因失败不应让回测整体失败
-        contributions = []
+    attribution = compute_attribution(
+        daily_weights, returns_df, None, nav_series, rebalances, daily_costs=daily_costs,
+    )
 
     n_days = max(0, len(rows) - 1)
     annualized_turnover = (
         total_turnover * trading_days / n_days if n_days > 0 else 0.0
     )
 
-    end_target = opt(len(price_dates) - 1)
+    end_opt = opt(len(price_dates) - 1)
+    end_target = pd.Series(0.0, index=assets) if end_opt is None else end_opt
 
     return BasketBacktestResult(
         nav=nav_df,
@@ -688,7 +753,8 @@ def run_basket_backtest(
         effective_start=effective_start,
         latest_target=_safe_dict(last_target.to_dict()),
         daily_weights=daily_weights,
-        asset_contributions=contributions,
+        asset_contributions=attribution["assets"],
+        attribution_summary=attribution["summary"],
         total_turnover=float(total_turnover),
         annualized_turnover=float(annualized_turnover),
         metrics=metrics,
@@ -696,7 +762,9 @@ def run_basket_backtest(
         latest_drift=_safe_dict(w_actual.to_dict()),
         end_optimal_target=_safe_dict(end_target.to_dict()),
         equal_weight_nav=eq_series,
-        equal_weight_metrics={k: float(v) for k, v in eq_metrics.items() if isinstance(v, (int, float))},
+        equal_weight_metrics=eq_metrics,
+        buy_hold_nav=hold_series,
+        buy_hold_metrics=hold_metrics,
         total_cost=float(total_cost),
         fees={
             "fee_rate": float(commission_rate),

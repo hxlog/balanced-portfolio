@@ -104,202 +104,107 @@ describe("mapIndexSnapshot", () => {
   });
 });
 
-describe("fetchIndexSnapshot", () => {
-  it("新接口可用时只请求一次（4 指标一次取全）", async () => {
-    const fetchMock = stubFetch((url) =>
-      url.startsWith("/api/v1/valuation/indices")
-        ? { status: 200, body: { data: [rawRow("000300")], meta: { as_of: "2026-11-27" } } }
-        : null,
-    );
-    const snapshot = await fetchIndexSnapshot({ window: "5y", metric: "pe_ttm" });
-    expect(snapshot!.source).toBe("v1");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("新接口不可用时降级旧接口", async () => {
-    const fetchMock = stubFetch((url) =>
-      url.startsWith("/api/valuation/indices")
-        ? { status: 200, body: { data: [rawRow("000300")] } }
+describe("估值页面受限 BFF", () => {
+  it("同源快照只发一次，保留行情日期和固定三年 PE/PB 分位", async () => {
+    const requests = stubFetch((url) =>
+      url === "/api/bff/valuation/snapshot?window=5y"
+        ? { status: 200, body: { data: [rawRow("000300", {
+            price_trade_date: "2026-11-26", pe_percentile_3y: 0, pb_percentile_3y: 71.8,
+          })] } }
         : null,
     );
     const snapshot = await fetchIndexSnapshot({ window: "5y", metric: "pb" });
-    expect(snapshot!.source).toBe("legacy");
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(String(fetchMock.mock.calls[1][0])).toContain("metric=pb");
+    expect(snapshot?.rows[0]).toMatchObject({
+      price_trade_date: "2026-11-26", pe_percentile_3y: 0, pb_percentile_3y: 71.8,
+    });
+    expect(requests).toHaveBeenCalledTimes(1);
   });
 
-  it("两个接口都失败返回 null（UI 显示占位）", async () => {
-    const fetchMock = stubFetch(() => null);
-    await expect(fetchIndexSnapshot({ window: "5y", metric: "pe_ttm" })).resolves.toBeNull();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-});
-
-describe("fetchIndexHistory / fetchBandHistories", () => {
-  const historyBody = {
-    data: {
-      series: [
-        { trade_date: "2026-01-02", value: 12.1 },
-        { trade_date: "2026-01-09", value: 12.3 },
-      ],
-      stats: { pct: 42.1, mean: 12.2, sd: 0.1, p20: 11, p50: 12, p80: 13, min_value: 10, max_value: 14, sample_size: 200 },
-    },
-  };
-
-  it("现网历史接口优先", async () => {
-    const fetchMock = stubFetch((url) =>
-      url.startsWith("/api/valuation/000300/history") ? { status: 200, body: historyBody } : null,
-    );
-    const history = await fetchIndexHistory("000300", "pb", "5y");
-    expect(history!.series).toHaveLength(2);
-    expect(history!.stats!.pct).toBeCloseTo(42.1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("现网失败后尝试 v1 历史接口", async () => {
-    const fetchMock = stubFetch((url) =>
-      url.startsWith("/api/v1/valuation/000300/history") ? { status: 200, body: historyBody } : null,
-    );
-    const history = await fetchIndexHistory("000300", "pe_ttm", "5y");
-    expect(history).not.toBeNull();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("一次拉取 4 个指标的历史（指标 tab 本地切换的数据基础）", async () => {
-    stubFetch((url) => (url.includes("/history") ? { status: 200, body: historyBody } : null));
-    const histories = await fetchBandHistories("000300", "5y");
-    expect(Object.keys(histories).sort()).toEqual(["dividend_yield_ttm", "erp", "pb", "pe_ttm"]);
-    expect(histories.pe_ttm!.series).toHaveLength(2);
-  });
-
-  it("全部失败时返回空对象，不抛错", async () => {
-    stubFetch(() => null);
+  it("快照、估值带、MVI 失败时不会绕过同源 BFF 或降级到未审核数据", async () => {
+    const requests = stubFetch(() => null);
+    await expect(fetchIndexSnapshot({ window: "5y", metric: "pb" })).resolves.toBeNull();
     await expect(fetchBandHistories("000300", "5y")).resolves.toEqual({});
+    await expect(fetchMvi()).resolves.toBeNull();
+    expect(requests).toHaveBeenCalledTimes(3);
+    for (const call of requests.mock.calls) expect(String(call[0])).toMatch(/^\/api\/bff\/valuation\//);
+  });
+
+  it("一次请求四个指标，零值不丢失，同日收盘不向前填充", async () => {
+    const requests = stubFetch((url) => url === "/api/bff/valuation/000300/bands?window=3y" ? {
+      status: 200,
+      body: {
+        data: {
+          series: [
+            { trade_date: "2026-11-25", pe_ttm: 11.1, pb: 1, erp: 0, close: 4000, dividend_yield_ttm: 0 },
+            { trade_date: "2026-11-26", pe_ttm: 12, pb: null, erp: -1, close: null, dividend_yield_ttm: 1.2 },
+          ],
+          stats: { pb: { pct: 42, sample_size: 155 } },
+        },
+        meta: { index_code: "000300", window: "3y", truncated: true },
+      },
+    } : null);
+    const histories = await fetchBandHistories("000300", "3y");
+    expect(requests).toHaveBeenCalledTimes(1);
+    expect(Object.keys(histories).sort()).toEqual(["dividend_yield_ttm", "erp", "pb", "pe_ttm"]);
+    expect(histories.erp?.series).toEqual([
+      { trade_date: "2026-11-25", value: 0, close: 4000 },
+      { trade_date: "2026-11-26", value: -1, close: null },
+    ]);
+    expect(histories.pb?.stats?.pct).toBe(42);
+    expect(histories.pb?.series).toHaveLength(1);
+    expect(histories.pb?.truncated).toBe(true);
+  });
+
+  it("数据源与请求窗口不匹配时拒绝渲染", async () => {
+    stubFetch(() => ({ status: 200, body: {
+      data: { series: [{ trade_date: "2026-11-25", pb: 1.4, value: 1.4, close: 4000 }] },
+      meta: { index_code: "000300", window: "5y" },
+    } }));
+    expect(await fetchIndexHistory("000300", "pb", "1y")).toBeNull();
   });
 });
 
-describe("mapMviPayload / fetchMvi", () => {
-  const latest = {
-    as_of: "2026-11-27",
-    mvi: 31.29,
-    cheap_score: 68.71,
-    risk_score: 66.92,
-    zone: "低估",
-    factors: { "PE 分位（反向）": 70.1 },
-    weights: { "PE 分位（反向）": 0.1686 },
-    contributions: { "PE 分位（反向）": 11.8 },
-    risk_factors: { 波动率分位: 70.2 },
+describe("公开 MVI 按方法版本审核", () => {
+  const latest = { as_of: "2026-12-24", mvi: 0, valuation_score: 71, risk_score: 10, method_version: "daily_3", regime: "R" };
+  const validation = {
+    passed: true, method_version: "daily_3", benchmark: "000985", n: 311,
+    horizon_days: 252, rank_ic: 0.19, icir: 0.61, as_of: "2026-12-25",
   };
-  const history = [
-    { as_of: "2026-11-13", mvi: 30.1, risk: 60.2 },
-    { as_of: "2026-11-20", mvi: 30.8, risk: 62.5 },
-    { as_of: "2026-11-27", mvi: 31.29, risk: 66.92 },
-  ];
+  const data = { latest, history: [latest], validation };
+  const overlay = { index_code: "000985", name: "中证全指", series: [
+    { trade_date: "2026-12-24", close: 4200.1 }, { trade_date: "2026-12-26", close: 0 },
+  ] };
 
-  it("解析 {data:{latest,history}} 新接口形态", () => {
-    const mvi = mapMviPayload({ data: { latest, history } })!;
-    expect(mvi.latest!.mvi).toBeCloseTo(31.29);
-    expect(mvi.latest!.cheap_score).toBeCloseTo(68.71);
-    expect(mvi.latest!.zone).toBe("低估");
-    expect(mvi.history).toHaveLength(3);
-    expect(mvi.history.at(-1)!.as_of).toBe("2026-11-27");
+  it("日频通过检验后展示最新值和历史，保留零分和真实风险分", async () => {
+    const requests = stubFetch((url) => url === "/api/bff/valuation/mvi?range=3y" ? { status: 200, body: { data } } : null);
+    const result = await fetchMvi("3y");
+    expect(result?.latest).toMatchObject(latest);
+    expect(result?.validation).toMatchObject(validation);
+    expect(result?.history[0]).toMatchObject({ mvi: 0, risk: 10 });
+    expect(requests).toHaveBeenCalledTimes(1);
   });
 
-  it("兼容纯序列数组（仅 history）", () => {
-    const mvi = mapMviPayload({ data: history })!;
-    expect(mvi.latest!.mvi).toBeCloseTo(31.29);
-    expect(mvi.history).toHaveLength(3);
+  it("未通过、缺失、版本错配、旧周频与无效 IC 全部隐藏", () => {
+    for (const bad of [
+      null, { data: [latest] }, { latest, history: [latest] },
+      { data: { ...data, validation: { ...validation, passed: false } } },
+      { data: { ...data, validation: { ...validation, rank_ic: null } } },
+      { data: { ...data, validation: { ...validation, horizon_days: 21 } } },
+      { data: { ...data, latest: { ...latest, mvi: null } } },
+      { data: { ...data, history: [{ ...latest, method_version: "old" }] } },
+    ]) {
+      expect(mapMviPayload(bad)).toBeNull();
+    }
+    expect(mapMviOverlay({ data: { overlay, mvi: [latest] } })).toBeNull();
   });
 
-  it("兼容旧 overview.meta.mvi 形态", () => {
-    const mvi = mapMviPayload({ latest, history })!;
-    expect(mvi.latest!.mvi).toBeCloseTo(31.29);
-  });
-
-  it("字段别名（date/value/risk_score）也能解析", () => {
-    const mvi = mapMviPayload({
-      data: [{ date: "2026-11-27", value: 31.29, risk_score: 66.92 }],
-    })!;
-    expect(mvi.history[0].as_of).toBe("2026-11-27");
-    expect(mvi.history[0].mvi).toBeCloseTo(31.29);
-    expect(mvi.history[0].risk).toBeCloseTo(66.92);
-  });
-
-  it("空响应返回 null", () => {
-    expect(mapMviPayload(null)).toBeNull();
-    expect(mapMviPayload({ data: {} })).toBeNull();
-  });
-
-  it("fetchMvi 新接口优先，失败降级 overview.meta.mvi", async () => {
-    const first = stubFetch((url) =>
-      url.startsWith("/api/v1/market/mvi?") ? { status: 200, body: { data: { latest, history } } } : null,
-    );
-    const mvi = await fetchMvi("5y");
-    expect(mvi!.latest!.mvi).toBeCloseTo(31.29);
-    expect(first).toHaveBeenCalledTimes(1);
-
-    stubFetch((url) =>
-      url.startsWith("/api/valuation/overview")
-        ? { status: 200, body: { data: [], meta: { mvi: { latest, history } } } }
-        : null,
-    );
-    const fallback = await fetchMvi("5y");
-    expect(fallback!.latest!.mvi).toBeCloseTo(31.29);
-  });
-});
-
-describe("mapMviOverlay / fetchMviOverlay", () => {
-  it("解析指数收盘序列与 MVI 序列，兼容字段别名", () => {
-    const overlay = mapMviOverlay({
-      data: {
-        index_code: "000985",
-        index_name: "中证全指",
-        series: [
-          { trade_date: "2024-01-02", close: 4200.1 },
-          { date: "2024-01-03", value: 4210.5 },
-          { date: "2024-01-04", price: 0 },
-        ],
-        mvi_series: [{ as_of: "2024-01-05", value: 30.2 }],
-      },
-    })!;
-    expect(overlay.code).toBe("000985");
-    expect(overlay.name).toBe("中证全指");
-    expect(overlay.series.map((point) => point.date)).toEqual(["2024-01-02", "2024-01-03"]);
-    expect(overlay.mvi).toHaveLength(1);
-    expect(overlay.mvi[0].mvi).toBeCloseTo(30.2);
-    expect(overlay.missing).toBe(false);
-  });
-
-  it("后端标注 missing 时保留 MVI 序列（不视为失败）", () => {
-    const overlay = mapMviOverlay({
-      data: {
-        index_code: "000985",
-        name: "中证全指",
-        series: [],
-        mvi: [{ as_of: "2024-01-05", mvi: 30.2, risk_score: 60.1 }],
-        missing: true,
-      },
-    })!;
-    expect(overlay.missing).toBe(true);
-    expect(overlay.series).toEqual([]);
-    expect(overlay.mvi).toHaveLength(1);
-    expect(overlay.mvi[0].risk).toBeCloseTo(60.1);
-  });
-
-  it("无有效序列时返回 null", () => {
-    expect(mapMviOverlay({ data: { series: [] } })).toBeNull();
-    expect(mapMviOverlay(null)).toBeNull();
-  });
-
-  it("fetchMviOverlay 附带 index 参数", async () => {
-    const fetchMock = stubFetch((url) =>
-      url.startsWith("/api/v1/market/mvi/overlay")
-        ? { status: 200, body: { data: { index_code: "000985", series: [{ date: "2024-01-02", close: 4200 }] } } }
-        : null,
-    );
-    const overlay = await fetchMviOverlay("000985");
-    expect(overlay!.series).toHaveLength(1);
-    expect(String(fetchMock.mock.calls[0][0])).toContain("index=000985");
+  it("已发布的同版本收盘序列才允许叠加，缺行情不补零", async () => {
+    stubFetch((url) => url.includes("/api/bff/valuation/mvi?") && url.includes("index=000985")
+      ? { status: 200, body: { data: { ...data, overlay } } } : null);
+    const result = await fetchMviOverlay("000985");
+    expect(result?.series).toEqual([{ date: "2026-12-24", close: 4200.1 }]);
+    expect(result?.mvi[0].mvi).toBe(0);
+    expect(mapMviOverlay({ data: { ...data, overlay: { ...overlay, missing: true, series: [] } } })?.missing).toBe(true);
   });
 });
 

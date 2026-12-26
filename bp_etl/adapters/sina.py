@@ -5,12 +5,13 @@
   因此日更只需 1 次因子请求 + 当日 bfq（腾讯 qt 批量已有），重建时用库内 bfq 历史 × 因子。
 - 港股 bfq / ETF bfq 复用 akshare 的 JS 解码实现（新浪 klc 文件需要 V8），
   只在需要时惰性 import，避免常驻内存。
-- 任何源异常 → `SourceParseError` / `SourceUnavailable`；qfq 直接拒绝。
+- 任何源异常 → `SourceParseError` / `SourceUnavailable`。
 """
 
 from __future__ import annotations
 
 import ast
+import math
 import re
 from datetime import date
 from typing import Any, Iterable, Sequence
@@ -90,14 +91,23 @@ def build_hfq_from_bfq(
         return []
     if not factors:
         raise SourceParseError(source, "hfq 因子为空")
-    points = sorted(factors)
+    cutoff = max(bar.trade_date for bar in bfq_bars)
+    validated: dict[date, float] = {}
+    for day, factor in factors:
+        if day > cutoff:
+            continue
+        if not math.isfinite(factor) or factor <= 0 or validated.get(day, factor) != factor:
+            raise SourceParseError(source, f"{day} 因子无效或冲突")
+        validated[day] = factor
+    points = sorted(validated.items())
     out: list[Bar] = []
     idx = 0
-    current = points[0][1]
     for bar in sorted(bfq_bars, key=lambda item: item.trade_date):
         while idx < len(points) and points[idx][0] <= bar.trade_date:
-            current = points[idx][1]
             idx += 1
+        if not idx:
+            continue
+        current = points[idx - 1][1]
         out.append(
             Bar(
                 symbol=bar.symbol,
@@ -108,7 +118,7 @@ def build_hfq_from_bfq(
                 close=bar.close * current,
                 volume=bar.volume,
                 amount=bar.amount,
-                pct_change=bar.pct_change,
+                pct_change=None,
                 source=source,
                 adjust="hfq",
             )
