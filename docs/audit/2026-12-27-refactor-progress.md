@@ -282,3 +282,10 @@ DuoBoard OI 表资金费率 ×100 归一（`fundingRateToPct`）；OI 卡 24h �
 ## 6. 下一步（唯一剩余：Phase E）
 1. git 同步前清理：重写 `README.md`（现状/架构/命令/验收）、清理冗余 docs/死文件、核对 `.gitignore` 与未跟踪产物；确保无密钥入库。
 2. `git add -A && git commit && git push`（用户已授权全部开发完成后同步）→ 最终报告；只有全部完成后才输出完成承诺。
+
+## 6b. Phase E 完成（2026-12-28 01:22 CST）
+
+- 重写 `README.md`（现状架构、模块路径、数据口径与治理、技术栈、本地开发/关键环境变量、部署运维、API/MCP、验证状态与免责声明）；删除死文件/旧管线（MDX、crypto-futures、旧 valuation 组件、HomeExperiment、旧 valuation tabs 等）；`.gitignore` 增补本地运行产物（`pytest-of-*/`、`var/`、`web/AGENTS.md`）并清理本地 pytest 目录。
+- 密钥扫描：仅被忽略的 `.env` 含真实配置；仓库内所有 `bp_live_*` 均为文档占位示例；`.env.example` 仅模板。未暂存 `.env`/构建产物/依赖目录。
+- git 同步：`git add -A`（442 files，+94655/−12506）→ commit `04f73e8`（含本台账后 follow-up 文档提交）→ **已推送到 `origin/main`**（`1299f65..04f73e8`）。
+- 全站重构 Phase A–E 全部完成并通过红蓝对抗、生产 Playwright（45/45 + 暗色 12/12）与 curl 渗透（28/28）。
