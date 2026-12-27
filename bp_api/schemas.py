@@ -29,7 +29,7 @@ class AssetOut(BaseModel):
     name: Optional[str] = None
     asset_class: Optional[str] = None
     vendor: Optional[str] = None       # 数据供应商中文短名(东财/新浪/腾讯/中金所/中债)
-    adjust: Optional[str] = None       # 复权类型: bfq/qfq/hfq(仅 ETF 有; None 表示不复权/不适用)
+    adjust: Optional[str] = None       # 复权类型: bfq/hfq(仅 ETF 有; None 表示不复权/不适用)
 
 
 class AssetIn(BaseModel):
@@ -65,10 +65,7 @@ class PortfolioPayloadBase(BaseModel):
             raise ValueError("单资产最大权重须在 (0, 1] 之间")
         return v
 
-    @field_validator(
-        "max_weight", "rebalance_band", "risk_free_rate",
-        "fee_rate", "slippage_rate", "stamp_duty_rate",
-    )
+    @field_validator("max_weight", "rebalance_band", "risk_free_rate")
     @classmethod
     def _round4(cls, v: Optional[float], info: ValidationInfo) -> Optional[float]:
         """数值统一 round4, 与 repositories._r4(Decimal HALF_UP, PG numeric round)同口径,
@@ -84,6 +81,18 @@ class PortfolioPayloadBase(BaseModel):
         if info.field_name == "max_weight" and out <= 0:
             raise ValueError("单资产最大权重须大于 0")
         return out
+
+    @field_validator("fee_rate", "slippage_rate", "stamp_duty_rate")
+    @classmethod
+    def _round6(cls, v: Optional[float]) -> Optional[float]:
+        """费率按 DB 6 位小数口径归一，保留 0.00015 等万分级费率。"""
+        if v is None:
+            return None
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError("数值必须有限")
+        d = Decimal(str(fv)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+        return float(d)
 
     @field_validator("risk_free_rate")
     @classmethod
@@ -201,7 +210,7 @@ class AssetAdminIn(BaseModel):
     category: Optional[str] = None
     start_date: Optional[date] = None
     is_deleted: int = 0
-    adjust: Optional[str] = None      # 复权: bfq/qfq/hfq; 仅 ETF 类目生效, 写入 extra_params
+    adjust: Optional[str] = None      # 复权: bfq/hfq; 仅 ETF 类目生效, 写入 extra_params
 
 
 class AssetSelectableIn(BaseModel):

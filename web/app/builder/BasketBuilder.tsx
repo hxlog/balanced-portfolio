@@ -7,10 +7,7 @@ import { toast } from "sonner";
 import {
   Loader2,
   Play,
-  Plus,
-  RefreshCw,
   Save,
-  Search,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -38,6 +35,7 @@ import {
   copyBasket,
   fetchBasket,
   optimizeBasket,
+  recomputeBasket,
   saveBasket,
   updateBasket,
 } from "@/lib/basket-api";
@@ -52,7 +50,6 @@ import {
 import {
   backtestFromLatestResult,
   basketAssetHash,
-  latestResultFromBacktest,
   latestResultParams,
   paramsMatch,
   paramsSnapshotFromInput,
@@ -61,8 +58,11 @@ import {
 } from "@/lib/basket-latest-result";
 import { modeSwitchHref } from "@/lib/basket-mode";
 import {
+  BASKET_FORM_DEFAULTS,
   basketFormFromRecord,
   basketItemsFromRecord,
+  defaultRiskFreePctFromSettings,
+  formatBandPctInput,
 } from "@/lib/basket-load";
 import { formatPct, normalizeRiskBudget } from "@/lib/basket-format";
 import { qk } from "@/lib/queries";
@@ -106,6 +106,16 @@ function defaultDateRange(): { start: string; end: string } {
   return { start: isoDate(start), end: isoDate(end) };
 }
 
+function formatInputNumber(value: number): string {
+  if (!Number.isFinite(value)) return "";
+  return String(+value.toFixed(4));
+}
+
+function parseNumberInput(value: string): number {
+  if (value.trim() === "") return Number.NaN;
+  return Number(value);
+}
+
 function canSaveAfterProbeError(error: unknown): boolean {
   const detail = (
     error as {
@@ -129,7 +139,7 @@ function BasketModeShell({ children }: { children: ReactNode }) {
   const quadrantHref = modeSwitchHref("/builder", query, "quadrant");
   return (
     <div className="flex-1 bg-bg-subtle/30 pb-16">
-      <div className="border-b border-border bg-background px-4 py-4 sm:px-6">
+      <div className="border-b border-primary/10 bg-background px-4 py-4 sm:px-6">
         <div className="mx-auto max-w-7xl">
           <PageModeHeader
             mode="basket"
@@ -141,7 +151,7 @@ function BasketModeShell({ children }: { children: ReactNode }) {
             ariaLabel="组合构建模式"
             trailing={
               <span className="hidden text-xs text-muted-foreground xl:inline">
-                单层风险平价 · 回测口径 后复权 hfq
+                单层优化 · 偏离带再平衡 · 扣费后回测
               </span>
             }
           />
@@ -256,9 +266,13 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
   const initialRange = useMemo(() => defaultDateRange(), []);
   const [startDate, setStartDate] = useState(initialRange.start);
   const [endDate, setEndDate] = useState(initialRange.end);
-  const [lookback, setLookback] = useState(156);
-  const [riskFreePct, setRiskFreePct] = useState(0);
-  const [bandPct, setBandPct] = useState(5);
+  const [lookback, setLookback] = useState(BASKET_FORM_DEFAULTS.lookbackDays);
+  const [riskFreeInput, setRiskFreeInput] = useState(
+    formatInputNumber(BASKET_FORM_DEFAULTS.riskFreePct),
+  );
+  const [bandInput, setBandInput] = useState(
+    formatBandPctInput(BASKET_FORM_DEFAULTS.bandPct),
+  );
   const [riskBudgetRaw, setRiskBudgetRaw] = useState<Record<string, string>>({});
   const [poolOpen, setPoolOpen] = useState(false);
   const [stockOpen, setStockOpen] = useState(false);
@@ -267,7 +281,6 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
   const [optimizeLoading, setOptimizeLoading] = useState(false);
   const [optimizeError, setOptimizeError] = useState<string | null>(null);
   const [optimizeSig, setOptimizeSig] = useState<string | null>(null);
-  const [reoptNonce, setReoptNonce] = useState(0);
 
   const [backtest, setBacktest] = useState<BasketBacktestResult | null>(null);
   const [backtestLoading, setBacktestLoading] = useState(false);
@@ -286,6 +299,7 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
   const [basketMapped, setBasketMapped] = useState(false);
   const [basketReloadNonce, setBasketReloadNonce] = useState(0);
   const [copying, setCopying] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   /**
    * 已完成 basket -> 资产池名称映射的记录。
    * poolReady=false 表示映射时资产池请求失败（名称退化为代码）：资产池重试成功后
@@ -295,6 +309,10 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
   /** 已用 latest_result 还原回测结果的 basket_id（每个篮子只还原一次，避免覆盖新回测）。 */
   const restoredBasketRef = useRef<number | null>(null);
   const backtestController = useRef<AbortController | null>(null);
+  const pendingRiskBudgetRef = useRef<Record<string, number> | null>(null);
+  const defaultRiskFreePctRef = useRef(BASKET_FORM_DEFAULTS.riskFreePct);
+  const riskFreeTouchedRef = useRef(false);
+  const loadedBasketRef = useRef<BasketRecord | null>(null);
 
   useEffect(
     () => () => {
@@ -322,11 +340,56 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
     [loadedBasket, viewer],
   );
 
+  // 默认无风险利率来自现有公开设置响应（如存在）；缺失时回退 0.015。
+  // 显式 0 是合法配置，解析后仍设为 0，不能用 `||` 回退。
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    void (async () => {
+      const endpoints = ["/api/bff/settings", "/api/settings"];
+      for (const endpoint of endpoints) {
+        try {
+          const response = await fetch(endpoint, {
+            cache: "no-store",
+            signal: controller.signal,
+          });
+          if (!response.ok) continue;
+          const payload: unknown = await response.json();
+          const pct = defaultRiskFreePctFromSettings(payload);
+          if (pct == null || cancelled) continue;
+          defaultRiskFreePctRef.current = pct;
+          if (!riskFreeTouchedRef.current && !loadedBasketRef.current) {
+            setRiskFreeInput(formatInputNumber(pct));
+          }
+          return;
+        } catch {
+          if (controller.signal.aborted) return;
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    loadedBasketRef.current = loadedBasket;
+  }, [loadedBasket]);
+
+  useEffect(() => {
+    if (basketId != null || riskFreeTouchedRef.current) return;
+    setRiskFreeInput(formatInputNumber(defaultRiskFreePctRef.current));
+  }, [basketId]);
+
   // ?basket=<id>：只请求 basket 详情；资产池由 useAssets 并行加载（两个请求同时起飞），
   // 名称/类别映射在下一个 effect 里等双方就绪后一次性完成。
   useEffect(() => {
     mappedBasketRef.current = null;
     restoredBasketRef.current = null;
+    pendingRiskBudgetRef.current = null;
+    riskFreeTouchedRef.current = false;
+    setActionError(null);
     setLoadedBasket(null);
     setItems([]);
     setBasketMapped(false);
@@ -344,19 +407,23 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
         if (cancelled) return;
         setLoadedBasket(record);
         setMethod(record.method as BasketMethod);
-        const form = basketFormFromRecord(record);
+        const form = basketFormFromRecord(record, {
+          ...BASKET_FORM_DEFAULTS,
+          riskFreePct: defaultRiskFreePctRef.current,
+        });
         setLookback(form.lookbackDays);
-        setBandPct(form.bandPct);
-        setRiskFreePct(form.riskFreePct);
-        if (form.start) setStartDate(form.start);
-        if (form.end) setEndDate(form.end);
+        setBandInput(formatBandPctInput(form.bandPct));
+        setRiskFreeInput(formatInputNumber(form.riskFreePct));
+        pendingRiskBudgetRef.current = form.riskBudget;
+        setStartDate(form.start ?? initialRange.start);
+        setEndDate(form.end ?? initialRange.end);
         setSaveName(record.name);
         setSaveDesc(record.description ?? "");
         toast.success("已载入篮子「" + record.name + "」", {
           description:
             isDemoBasket(record) && !isSuperAdmin
               ? "示例篮子只读，可点「复制并编辑」生成自己的篮子"
-              : "可修改后重新运行回测",
+              : "可修改参数并重新运行回测",
         });
       } catch (error) {
         if (!cancelled) {
@@ -386,8 +453,24 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
     if (mapped && mapped.basketId === loadedBasket.basket_id) {
       if (mapped.poolReady || !poolReady) return;
     }
+    const isFirstMapping = !mapped || mapped.basketId !== loadedBasket.basket_id;
     mappedBasketRef.current = { basketId: loadedBasket.basket_id, poolReady };
-    setItems(basketItemsFromRecord(loadedBasket, poolAssets));
+    const mappedItems = basketItemsFromRecord(loadedBasket, poolAssets);
+    setItems(mappedItems);
+    if (isFirstMapping) {
+      const restoredBudget = pendingRiskBudgetRef.current;
+      if (restoredBudget) {
+        const next: Record<string, string> = {};
+        for (const item of mappedItems) {
+          const value = restoredBudget[item.key];
+          if (value != null) next[item.key] = formatInputNumber(value);
+        }
+        setRiskBudgetRaw(next);
+      } else {
+        setRiskBudgetRaw({});
+      }
+      pendingRiskBudgetRef.current = null;
+    }
     setBasketMapped(true);
   }, [
     initialAssets.length,
@@ -423,6 +506,23 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
       toast.error("请先添加资产");
       return;
     }
+    if (!lookbackValid) {
+      toast.error("回看窗口至少需要 2 个交易日");
+      return;
+    }
+    if (!riskFreeValid) {
+      toast.error("请输入有效的无风险利率");
+      return;
+    }
+    if (!bandValid) {
+      toast.error("请输入有效的再平衡带");
+      return;
+    }
+    if (!dateRangeValid) {
+      toast.error("回测开始日期不能晚于结束日期");
+      return;
+    }
+    setActionError(null);
     setSaving(true);
     try {
       const params: Record<string, unknown> = {
@@ -433,18 +533,6 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
         end: endDate || undefined,
       };
       if (method === "risk_budget") params.risk_budget = budgetValues;
-      // 仅当展示中的回测结果仍对应当前表单（含 latest_result.params 绑定）时才写回；
-      // 参数已变更/结果过期时保留库里旧结果，避免把旧净值标成新参数。
-      const latestResult =
-        backtest && backtestResultBound
-          ? latestResultFromBacktest(backtest, {
-              lookback_days: lookbackDays,
-              rebalance_band: band,
-              risk_free: riskFree,
-              start: startDate || null,
-              end: endDate || null,
-            })
-          : null;
       const definition = {
         name: saveName.trim(),
         description: saveDesc.trim() || null,
@@ -452,32 +540,72 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
         assets: items.map((item) => ({ symbol: item.symbol, source: item.source })),
         params,
       };
+      const priorValidBacktest = backtest != null && backtestResultBound;
+      let basketIdForSave: number;
+      let createdNew = false;
+      let canRecompute = false;
       if (loadedBasket) {
-        if (isDemoBasket(loadedBasket)) {
-          await updateBasket(loadedBasket.basket_id, definition);
-        } else {
-          await updateBasket(loadedBasket.basket_id, {
-            ...definition,
-            // 没有回测结果时不提交该字段（避免把已有 latest_result 清空成 null）。
-            ...(latestResult ? { latest_result: latestResult } : {}),
-          });
-        }
-        toast.success("篮子已更新");
-        setSaveOpen(false);
+        basketIdForSave = loadedBasket.basket_id;
+        await updateBasket(basketIdForSave, definition);
+        canRecompute = Boolean(access?.canEdit);
+        setLoadedBasket((previous) =>
+          previous
+            ? {
+                ...previous,
+                name: definition.name,
+                description: definition.description,
+                method: definition.method,
+                assets: definition.assets,
+                params: definition.params,
+                updated_at: new Date().toISOString(),
+              }
+            : previous,
+        );
       } else {
         const created = await saveBasket(definition);
-        // POST 创建时后端忽略客户端 latest_result（防伪造）：创建成功后再 PATCH 回测结果。
-        if (latestResult) {
-          await updateBasket(created.basket_id, {
-            latest_result: latestResult,
-          }).catch(() => undefined);
+        basketIdForSave = created.basket_id;
+        createdNew = true;
+        canRecompute = true;
+      }
+
+      // 结果不再信任客户端 PATCH：定义保存成功后，由服务端 recompute 生成/刷新 latest_result。
+      // 仅当当前存在与表单一致的有效回测，且保存者为所有者/管理员时触发。
+      let recomputeErrorMessage: string | null = null;
+      if (priorValidBacktest && canRecompute) {
+        try {
+          await recomputeBasket(basketIdForSave);
+        } catch (error) {
+          recomputeErrorMessage = basketErrorMessage(error);
         }
-        toast.success("篮子已保存，可在 /dashboard 查看");
-        setSaveOpen(false);
-        router.replace("/builder?mode=basket&basket=" + created.basket_id, { scroll: false });
+      }
+
+      if (recomputeErrorMessage) {
+        const message =
+          "篮子定义已保存，但服务端重算失败：" + recomputeErrorMessage;
+        setActionError(message);
+        toast.error(message);
+      } else if (priorValidBacktest && canRecompute) {
+        toast.success(
+          createdNew
+            ? "篮子已保存，服务端已重算结果"
+            : "篮子已更新，服务端已重算结果",
+        );
+      } else {
+        toast.success(
+          createdNew ? "篮子已保存，可在 /dashboard 查看" : "篮子已更新",
+        );
+      }
+
+      setSaveOpen(false);
+      if (createdNew) {
+        router.replace("/builder?mode=basket&basket=" + basketIdForSave, {
+          scroll: false,
+        });
       }
     } catch (error) {
-      toast.error(basketErrorMessage(error));
+      const message = basketErrorMessage(error);
+      setActionError(message);
+      toast.error(message);
     } finally {
       setSaving(false);
     }
@@ -501,7 +629,9 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
         scroll: false,
       });
     } catch (error) {
-      toast.error(basketErrorMessage(error));
+      const message = basketErrorMessage(error);
+      setActionError(message);
+      toast.error(message);
     } finally {
       setCopying(false);
     }
@@ -522,6 +652,7 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
 
   // 风险预算：新资产默认 1（等预算），移除资产同步清理；输入保持字符串以允许清空。
   useEffect(() => {
+    if (basketLoading || (loadedBasket != null && !basketMapped)) return;
     setRiskBudgetRaw((previous) => {
       let changed = false;
       const next: Record<string, string> = {};
@@ -535,7 +666,7 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
       if (Object.keys(previous).length !== Object.keys(next).length) changed = true;
       return changed ? next : previous;
     });
-  }, [items]);
+  }, [items, basketLoading, loadedBasket, basketMapped]);
 
   const rawBudget = useMemo(() => {
     const out: Record<string, number> = {};
@@ -546,15 +677,25 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
   }, [items, riskBudgetRaw]);
   const budgetValues = useMemo(() => normalizeRiskBudget(rawBudget), [rawBudget]);
 
+  const riskFreePct = parseNumberInput(riskFreeInput);
+  const bandPct = parseNumberInput(bandInput);
   const lookbackValid = Number.isFinite(lookback) && lookback >= 2;
   const riskFreeValid = Number.isFinite(riskFreePct);
   const bandValid = Number.isFinite(bandPct) && bandPct >= 0;
+  const dateRangeValid = !startDate || !endDate || startDate <= endDate;
   const lookbackDays = lookbackValid ? Math.max(2, Math.round(lookback)) : 156;
-  const riskFree = riskFreeValid ? riskFreePct / 100 : 0;
+  const riskFree = riskFreeValid ? riskFreePct / 100 : 0.015;
   const band = bandValid ? Math.min(1, Math.max(0, bandPct / 100)) : 0.05;
 
   const optimizePayload = useMemo<BasketOptimizeInput | null>(() => {
-    if (items.length === 0 || !lookbackValid || !riskFreeValid) return null;
+    if (
+      items.length === 0 ||
+      !lookbackValid ||
+      !riskFreeValid ||
+      !dateRangeValid
+    ) {
+      return null;
+    }
     return {
       assets: items.map((item) => ({ symbol: item.symbol, source: item.source })),
       method,
@@ -572,6 +713,9 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
     riskFreeValid,
     riskFree,
     budgetValues,
+    startDate,
+    endDate,
+    dateRangeValid,
   ]);
 
   const backtestPayload = useMemo<BasketBacktestInput | null>(() => {
@@ -602,8 +746,18 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
       asset_hash: basketAssetHash(
         items.map((item) => ({ symbol: item.symbol, source: item.source })),
       ),
+      ...(method === "risk_budget" ? { risk_budget: budgetValues } : {}),
     }),
-    [lookbackDays, band, riskFree, startDate, endDate, method, items],
+    [
+      lookbackDays,
+      band,
+      riskFree,
+      startDate,
+      endDate,
+      method,
+      items,
+      budgetValues,
+    ],
   );
   /**
    * 展示中的结果参数已知且与当前表单不一致 → 提示「结果参数已变更，请重新回测」；
@@ -680,9 +834,9 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
       clearTimeout(timer);
       controller.abort();
     };
-    // optimizeSig 已覆盖 optimizePayload 的全部内容；reoptNonce 用于手动重试。
+    // currentOptimizeSig 已覆盖 optimizePayload 的全部内容（含起止日期与风险预算）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentOptimizeSig, reoptNonce]);
+  }, [currentOptimizeSig]);
 
   // 清空篮子时同时清掉旧回测，避免留下无对应成分的曲线。
   useEffect(() => {
@@ -731,8 +885,6 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
     setRiskBudgetRaw((previous) => ({ ...previous, [key]: value }));
   };
 
-  const reoptimize = () => setReoptNonce((value) => value + 1);
-
   const runBacktest = async () => {
     if (!backtestPayload || backtestLoading) return;
     backtestController.current?.abort();
@@ -746,30 +898,8 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
       setBacktest(result);
       setBacktestSig(JSON.stringify(backtestPayload));
       // 本次结果由当前回测入参计算，参数必然匹配：记录下来供「保存」判定与过期提示使用。
+      // 结果不再由前端 PATCH latest_result；保存定义后由服务端 recompute 统一生成。
       setResultParams(paramsSnapshotFromInput(backtestPayload));
-      // 自有篮子：回测成功后把完整结果（含 nav + params 绑定 + 后端提供的等权/调仓数据）
-      // PATCH 到 latest_result，下次打开直接用该结果还原，不必重跑回测。
-      // 示例篮子只能走服务端 recompute，跳过。
-      if (loadedBasket && !isDemoBasket(loadedBasket) && access?.canEdit) {
-        const latestResult = latestResultFromBacktest(result, {
-          lookback_days: backtestPayload.lookback_days,
-          rebalance_band: backtestPayload.rebalance_band,
-          risk_free: backtestPayload.risk_free,
-          start: backtestPayload.start ?? null,
-          end: backtestPayload.end ?? null,
-        });
-        void updateBasket(loadedBasket.basket_id, {
-          latest_result: latestResult,
-        })
-          .then(() => {
-            toast.success("回测结果已保存", {
-              description: "再次打开该篮子会直接显示本次净值与扣费后指标",
-            });
-          })
-          .catch((error) => {
-            toast.error("回测结果保存失败：" + basketErrorMessage(error));
-          });
-      }
     } catch (error) {
       if (controller.signal.aborted) return;
       const message = basketErrorMessage(error);
@@ -782,7 +912,7 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
 
   /**
    * 把搜索到的股票接入资产池：先 probe（与 /admin/assets 同一道门禁），
-   * 通过后保存；后端按 stock_sina 自动抓取不复权/后复权两口径（qfq 已停用），回测主口径为后复权。
+   * 通过后保存；后端按 stock_sina 自动抓取不复权/后复权两口径，回测主口径为后复权。
    */
   const ingestStock = async (item: BasketItem) => {
     if (readOnly) {
@@ -840,9 +970,9 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
       void api.revalidateAssets().catch(() => {});
       toast.success(
         result.ingest_queued
-          ? "已接入，后台正在拉取不复权 / 后复权两口径历史行情"
+          ? "已接入，后台正在拉取历史行情"
           : "已接入资产池",
-        { description: "行情就绪后点「重新优化」即可参与计算" },
+        { description: "行情清洗完成后即可参与计算" },
       );
     } catch (error) {
       toast.error(basketErrorMessage(error));
@@ -851,7 +981,8 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
     }
   };
 
-  const canOptimize = items.length > 0 && lookbackValid && riskFreeValid;
+  const canOptimize =
+    items.length > 0 && lookbackValid && riskFreeValid && dateRangeValid;
   const canBacktest = canOptimize && bandValid;
   const activeMethod =
     BASKET_METHOD_OPTIONS.find((option) => option.value === method) ??
@@ -883,7 +1014,9 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
         <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-2xl font-semibold tracking-tight">一篮子资产</h1>
+              <h1 className="text-2xl font-semibold tracking-tight sm:text-[1.75rem]">
+                一篮子资产
+              </h1>
               {loadedBasket && demoBasket ? (
                 <Badge
                   variant="outline"
@@ -898,35 +1031,18 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
                 </Badge>
               ) : null}
             </div>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {loadedBasket
-                ? "已载入「" + loadedBasket.name + "」："
-                : ""}
-              选择资产与方法，自动计算目标权重，并按偏离带做再平衡回测。
+            <p className="mt-1 max-w-2xl text-sm leading-relaxed text-muted-foreground">
+              {loadedBasket ? `已载入「${loadedBasket.name}」：` : ""}
+              选择资产与优化方法，系统自动计算目标权重，并按偏离带做再平衡回测。
             </p>
           </div>
-          <div className="flex gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setPoolOpen(true)}
-              disabled={readOnly}
-              title={readOnly ? "示例篮子只读，复制后即可编辑" : undefined}
-            >
-              <Plus className="mr-1 h-4 w-4" />
-              资产池
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => setStockOpen(true)}
-              disabled={readOnly}
-              title={readOnly ? "示例篮子只读，复制后即可编辑" : undefined}
-            >
-              <Search className="mr-1 h-4 w-4" />
-              搜索股票
-            </Button>
-          </div>
         </div>
+
+        {actionError ? (
+          <div className="mb-5">
+            <BasketErrorPanel message={actionError} />
+          </div>
+        ) : null}
 
         {readOnly && loadedBasket ? (
           <div className="mb-5 flex flex-wrap items-center gap-3 rounded-lg border border-primary/25 bg-primary/5 px-4 py-3 text-sm">
@@ -974,10 +1090,12 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
             readOnly={readOnly}
           />
 
-          <Card>
+          <Card className="border-border/80">
             <CardHeader>
-              <CardTitle className="text-base">优化配置</CardTitle>
-              <CardDescription>切换方法后自动重算权重</CardDescription>
+              <CardTitle className="text-base tracking-tight">优化配置</CardTitle>
+              <CardDescription>
+                修改方法或参数后自动重算权重；回测结果过期会明确提示。
+              </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4 pt-0">
               <div className="grid grid-cols-2 gap-2">
@@ -1058,82 +1176,106 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
                   )}
                 </label>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="block space-y-1 text-xs">
-                    <span className="font-medium">回测开始</span>
-                    <Input
-                      type="date"
-                      value={startDate}
-                      onChange={(event) => setStartDate(event.target.value)}
-                      disabled={readOnly}
-                      className="w-full font-mono text-xs"
-                    />
-                  </label>
-                  <label className="block space-y-1 text-xs">
-                    <span className="font-medium">回测结束</span>
-                    <Input
-                      type="date"
-                      value={endDate}
-                      onChange={(event) => setEndDate(event.target.value)}
-                      disabled={readOnly}
-                      className="w-full font-mono text-xs"
-                    />
-                  </label>
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="block space-y-1 text-xs">
+                      <span className="font-medium">回测开始</span>
+                      <Input
+                        type="date"
+                        value={startDate}
+                        max={endDate || undefined}
+                        onChange={(event) => setStartDate(event.target.value)}
+                        disabled={readOnly}
+                        aria-invalid={!dateRangeValid}
+                        className="w-full font-mono text-xs"
+                      />
+                    </label>
+                    <label className="block space-y-1 text-xs">
+                      <span className="font-medium">回测结束</span>
+                      <Input
+                        type="date"
+                        value={endDate}
+                        min={startDate || undefined}
+                        onChange={(event) => setEndDate(event.target.value)}
+                        disabled={readOnly}
+                        aria-invalid={!dateRangeValid}
+                        className="w-full font-mono text-xs"
+                      />
+                    </label>
+                  </div>
+                  {!dateRangeValid && (
+                    <p className="text-[11px] text-destructive">
+                      回测开始日期不能晚于结束日期
+                    </p>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <label className="block space-y-1 text-xs">
                     <span className="font-medium">无风险利率</span>
                     <div className="flex items-center gap-1.5">
                       <Input
                         type="number"
+                        inputMode="decimal"
                         step="0.01"
-                        value={Number.isFinite(riskFreePct) ? riskFreePct : ""}
-                        onChange={(event) =>
-                          setRiskFreePct(Number(event.target.value))
-                        }
+                        value={riskFreeInput}
+                        onChange={(event) => {
+                          riskFreeTouchedRef.current = true;
+                          setRiskFreeInput(event.target.value);
+                        }}
                         disabled={readOnly}
                         aria-invalid={!riskFreeValid}
                         className="w-full font-mono tabular-nums"
                       />
                       <span className="shrink-0 text-muted-foreground">%</span>
                     </div>
+                    {!riskFreeValid ? (
+                      <span className="text-destructive">
+                        请输入数字（0 表示无无风险利率）
+                      </span>
+                    ) : (
+                      <span className="text-muted-foreground">
+                        年化百分数；0 为有效输入。
+                      </span>
+                    )}
                   </label>
                   <label className="block space-y-1 text-xs">
                     <span className="font-medium">再平衡带</span>
                     <div className="flex items-center gap-1.5">
                       <Input
                         type="number"
+                        inputMode="decimal"
                         min={0}
-                        step="0.5"
-                        value={Number.isFinite(bandPct) ? bandPct : ""}
-                        onChange={(event) => setBandPct(Number(event.target.value))}
+                        step="0.01"
+                        value={bandInput}
+                        onChange={(event) => setBandInput(event.target.value)}
+                        onBlur={() => {
+                          if (Number.isFinite(bandPct)) {
+                            setBandInput(formatBandPctInput(bandPct));
+                          }
+                        }}
                         disabled={readOnly}
                         aria-invalid={!bandValid}
                         className="w-full font-mono tabular-nums"
                       />
                       <span className="shrink-0 text-muted-foreground">%</span>
                     </div>
+                    {!bandValid ? (
+                      <span className="text-destructive">
+                        请输入不小于 0 的数字
+                      </span>
+                    ) : (
+                      <span className="text-muted-foreground">
+                        默认 5.00%；偏离超过该百分点时整体再平衡。
+                      </span>
+                    )}
                   </label>
                 </div>
               </div>
 
-              <div className="flex flex-col gap-2 pt-1 sm:flex-row">
+              <div className="pt-1">
                 <Button
-                  variant="outline"
-                  className="flex-1"
-                  onClick={reoptimize}
-                  disabled={!canOptimize || optimizeLoading}
-                >
-                  {optimizeLoading ? (
-                    <Loader2 className="mr-1 h-4 w-4 animate-spin" />
-                  ) : (
-                    <RefreshCw className="mr-1 h-4 w-4" />
-                  )}
-                  重新优化
-                </Button>
-                <Button
-                  className="flex-1"
+                  className="w-full"
                   onClick={runBacktest}
                   disabled={!canBacktest || backtestLoading}
                 >
@@ -1162,7 +1304,7 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
                   if (!saveName) setSaveName(loadedBasket?.name ?? "");
                   setSaveOpen(true);
                 }}
-                disabled={items.length === 0 || copying}
+                disabled={items.length === 0 || copying || saving}
                 title={
                   readOnly
                     ? "示例篮子只读：复制为自己的篮子后即可编辑保存"
@@ -1192,7 +1334,6 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
                   该篮子只读；仅管理员可编辑示例，普通用户可复制后编辑。
                 </p>
               ) : null}
-              {optimizeError && <BasketErrorPanel message={optimizeError} />}
             </CardContent>
           </Card>
         </div>
@@ -1220,7 +1361,9 @@ export function BasketBuilder({ initialAssets = [] }: { initialAssets?: Asset[] 
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{loadedBasket ? "保存篮子更改" : "保存篮子"}</DialogTitle>
-            <DialogDescription>保存后可在 /dashboard 查看、编辑与复制。</DialogDescription>
+            <DialogDescription>
+              保存篮子定义；若当前回测有效，将交由服务端重算并写入最新结果。
+            </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
             <label className="block space-y-1 text-xs">

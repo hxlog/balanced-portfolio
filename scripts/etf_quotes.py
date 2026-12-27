@@ -3,9 +3,9 @@
 
 模式：
   --mode sync      同步场内基金列表（新浪基金行情分类）→ bp_etf_master
-  --mode backfill  三口径历史回填（腾讯 fqkline，800/页，默认近 6 年）
+  --mode backfill  两口径历史回填（腾讯 fqkline，800/页，默认近 6 年）
   --mode daily     收盘后批量快照，仅写当日 bfq（腾讯 qt.gtimg.cn，60 只/请求）
-  --mode weekly    近 N 天三口径增量（复权因子变化时刷新近端）
+  --mode weekly    近 N 天两口径增量（复权因子变化时刷新近端）
 
 用法：
   python scripts/etf_quotes.py --mode sync
@@ -13,7 +13,7 @@
   python scripts/etf_quotes.py --mode daily
   python scripts/etf_quotes.py --mode weekly --days 40 --threads 8
 
-口径：bfq 不复权（现价用）、qfq 前复权、hfq 后复权（腾讯口径=单位累计净值，
+口径：bfq 不复权（现价用）、hfq 后复权（腾讯口径=单位累计净值，
 与东财 hfq 绝对值不同，仅收益率可比）。
 """
 from __future__ import annotations
@@ -149,7 +149,7 @@ def universe_from_db(codes: Sequence[str] | None = None) -> list[tuple[str, str]
         return [(row[0], row[1] or "") for row in cur.fetchall()]
 
 
-_EM_ADJUST = {"bfq": "", "qfq": "qfq", "hfq": "hfq"}
+_EM_ADJUST = {"bfq": "", "hfq": "hfq"}
 
 
 def em_series(code: str, adjust: str, start: date, end: date) -> list[tuple]:
@@ -289,7 +289,7 @@ def fetch_page(session, code: str, market: str, adjust: str, end: date, count: i
     start = end - timedelta(days=365 * 10)
     param = f"{symbol},day,,{end.isoformat()},{count},{kind}"
     param_range = f"{symbol},day,{start.isoformat()},{end.isoformat()},{count},{kind}"
-    key = {"bfq": "day", "qfq": "qfqday", "hfq": "hfqday"}[adjust]
+    key = {"bfq": "day", "hfq": "hfqday"}[adjust]
     for url, param in (
         (KLINE_ALT, param),
         (NEWFQ_ALT, param_range),
@@ -382,7 +382,7 @@ def run_backfill(codes, years: int, threads: int, force: bool, end: date, source
         return 1
     floor = end - timedelta(days=365 * years)
     if adjusts is None:
-        adjusts = ["bfq", "qfq", "hfq"] if source == "tencent" else ["bfq"]
+        adjusts = ["bfq", "hfq"] if source == "tencent" else ["bfq"]
     tasks = [(code, market, adjust) for code, market in universe for adjust in adjusts]
     print(f"backfill etf={len(universe)} tasks={len(tasks)} end={end} floor={floor}", flush=True)
 
@@ -543,7 +543,7 @@ def run_weekly(days: int, threads: int, source: str = "tencent") -> int:
     end = datetime.now(CN).date()
     start = end - timedelta(days=days)
     universe = universe_from_db()
-    adjusts = ("bfq", "qfq", "hfq") if source == "tencent" else ("bfq",)
+    adjusts = ("bfq", "hfq") if source == "tencent" else ("bfq",)
     tasks = [(code, market, adjust) for code, market in universe for adjust in adjusts]
     print(f"weekly etf tasks={len(tasks)} window={start}..{end}", flush=True)
 
@@ -585,12 +585,12 @@ def main() -> int:
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--end", type=str, default="")
     parser.add_argument("--force", action="store_true")
-    parser.add_argument("--adjusts", type=str, default="", help="逗号分隔，如 bfq,qfq,hfq；空=按 source 默认")
+    parser.add_argument("--adjusts", type=str, default="", help="逗号分隔，如 bfq,hfq；空=按 source 默认")
     parser.add_argument(
         "--source",
         choices=["tencent", "sina", "em", "auto"],
         default="auto",
-        help="行情源：tencent（三口径，易被 WAF）/ sina（新浪，服务器可用；仅 bfq）",
+        help="行情源：tencent（bfq/hfq，易被 WAF）/ sina（新浪，服务器可用；仅 bfq）",
     )
     args = parser.parse_args()
     codes = [item.strip() for item in args.codes.split(",") if item.strip()]

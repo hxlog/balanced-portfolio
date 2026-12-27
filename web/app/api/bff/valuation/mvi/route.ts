@@ -7,7 +7,9 @@ export async function GET(request: NextRequest) {
   if (!guard.ok) return guard.response;
 
   const range = request.nextUrl.searchParams.get("range") ?? "5y";
-  const overlay = request.nextUrl.searchParams.get("overlay");
+  const overlay =
+    request.nextUrl.searchParams.get("index") ??
+    request.nextUrl.searchParams.get("overlay");
   const payload = await queryValuationMvi(range, overlay);
   return NextResponse.json(
     { data: payload, error: null },

@@ -51,13 +51,18 @@ def test_stale_after_band_change():
 
 
 def test_r4_aligns_with_pg_numeric_round():
-    """迁移 39 回填用 PG round(numeric,4) = half-away-from-zero(0.00015→0.0002),
-    Python 内建 round 受银行家舍入+浮点表示影响会得到 0.0001;
-    _r4 必须与 PG 口径一致, 否则生产存量 done 组合(fee/slippage=0.00015)全部假阳性 stale。"""
+    """bp_portfolio 的 weight/band 是 numeric 4 位, 走 _r4(HALF_UP, 对齐 PG round);
+    fee_rate/slippage_rate/stamp_duty_rate 是 numeric(10,6), 走 _r6,
+    必须保留 0.00015(1.5bp), 不能套用 4 位取整。"""
+    from bp_api.repositories import _r4, _r6
+    assert _r4(0.00015) == 0.0002  # PG numeric round(0.00015, 4) HALF_UP
+    assert _r6(0.00015) == 0.00015
     c = canonical_params(_pdef())
-    assert c["fee_rate"] == 0.0002
-    assert c["slippage_rate"] == 0.0002
-    assert c["stamp_duty_rate"] == 0.0005  # 0.0005 不在边界, 两侧一致
+    assert c["max_weight"] == 0.3333
+    assert c["rebalance_band"] == 0.07
+    assert c["fee_rate"] == 0.00015
+    assert c["slippage_rate"] == 0.00015
+    assert c["stamp_duty_rate"] == 0.0005
 
 
 def test_not_stale_when_snapshot_assets_pg_collation_order():
@@ -93,22 +98,121 @@ def test_payload_numeric_round4():
     )
     assert p.rebalance_band == 0.07
     assert p.max_weight == 0.3333
-    assert p.fee_rate == 0.0002 or p.fee_rate == 0.00015  # round(0.00015000000001,4)=0.0002
+    assert p.fee_rate == 0.00015  # numeric(10,6) 6 位口径, 保留 1.5bp
+    assert p.slippage_rate == 0.00015
+    assert p.stamp_duty_rate == 0.0005
 
 
 def test_schema_round4_same_semantics_as_repo_r4():
-    """schemas 取整校验器与 repositories._r4(Decimal HALF_UP, 对齐 PG numeric round)
-    必须同口径: 内建 round 是银行家舍入(0.00015→0.0001), 与迁移 39 快照(0.0002)错位
-    会造成 diff/stale 假阳性。"""
-    from bp_api.repositories import _r4
+    """schemas 的 4 位字段(max_weight/rebalance_band/risk_free_rate)与
+    repositories._r4 同口径; 费率三列与 repositories._r6 同口径(numeric(10,6)),
+    不能把 0.00015 按 4 位取整。"""
+    from bp_api.repositories import _r4, _r6
     from bp_api.schemas import UpdatePortfolioIn
-    for v in (0.00015, 0.00015000000001, 0.00025, 0.05, 0.00005, 0.1, 0.07, 0.07000000000000001):
+    values = (0.00015, 0.00015000000001, 0.00025, 0.05, 0.00005, 0.1, 0.07, 0.07000000000000001)
+    for v in values:
         p = UpdatePortfolioIn(
             name="x", start_date=date(2018, 1, 1),
             assets=[{"symbol": "A", "source": "s", "quadrant": "recovery"}],
-            fee_rate=v, risk_free_rate=0.02,
+            max_weight=v, rebalance_band=v, risk_free_rate=v,
         )
-        assert p.fee_rate == _r4(v), v
+        assert p.max_weight == _r4(v), v
+        assert p.rebalance_band == _r4(v), v
+        assert p.risk_free_rate == _r4(v), v
+
+        p = UpdatePortfolioIn(
+            name="x", start_date=date(2018, 1, 1),
+            assets=[{"symbol": "A", "source": "s", "quadrant": "recovery"}],
+            fee_rate=v, slippage_rate=v, risk_free_rate=0.02,
+        )
+        assert p.fee_rate == _r6(v), v
+        assert p.slippage_rate == _r6(v), v
+    for v in (0.00015, 0.00015000000001, 0.00005, 0.0005, 0.01):
+        p = UpdatePortfolioIn(
+            name="x", start_date=date(2018, 1, 1),
+            assets=[{"symbol": "A", "source": "s", "quadrant": "recovery"}],
+            stamp_duty_rate=v, risk_free_rate=0.02,
+        )
+        assert p.stamp_duty_rate == _r6(v), v
+
+
+def test_round6_half_up_including_zero():
+    """numeric(10,6) 6 位 HALF_UP 归一: 0 与边界值必须严格对齐 PG numeric round。"""
+    from bp_api.repositories import _r6
+    from bp_api.schemas import UpdatePortfolioIn
+    cases = (
+        (0.0, 0.0),
+        (0.0000004, 0.0),
+        (0.0000005, 0.000001),
+        (0.0000015, 0.000002),
+        (0.0000025, 0.000003),  # HALF_UP, 非银行家舍入
+        (0.00015, 0.00015),
+        (0.00015000000001, 0.00015),
+        (0.1, 0.1),
+    )
+    for raw, expected in cases:
+        assert _r6(raw) == expected, raw
+        p = UpdatePortfolioIn(
+            name="x", start_date=date(2018, 1, 1),
+            assets=[{"symbol": "A", "source": "s", "quadrant": "recovery"}],
+            fee_rate=raw, slippage_rate=raw,
+            stamp_duty_rate=raw if raw <= 0.01 else 0.0005,
+            risk_free_rate=0.02,
+        )
+        assert p.fee_rate == expected, raw
+        assert p.slippage_rate == expected, raw
+        if raw <= 0.01:
+            assert p.stamp_duty_rate == expected, raw
+
+
+def test_default_fee_rates_preserve_00015():
+    """默认手续费/滑点为 0.00015(1.5bp), 不得被 4 位取整改写。"""
+    from bp_api.schemas import CreatePortfolioIn, UpdatePortfolioIn
+    for model in (CreatePortfolioIn, UpdatePortfolioIn):
+        p = model(
+            name="x", start_date=date(2018, 1, 1),
+            assets=[{"symbol": "A", "source": "s", "quadrant": "recovery"}],
+        )
+        assert p.fee_rate == 0.00015
+        assert p.slippage_rate == 0.00015
+        assert p.stamp_duty_rate == 0.0005
+    c = canonical_params(_pdef())
+    assert c["fee_rate"] == 0.00015
+    assert c["slippage_rate"] == 0.00015
+    assert c["stamp_duty_rate"] == 0.0005
+
+
+def test_fee_rate_round_trip_and_noop_diff():
+    """6 位费率经 schema → canonical_params 往返保持 0.00015, 相同提交 diff 为空。"""
+    from bp_api.repositories import diff_payload
+    from bp_api.schemas import UpdatePortfolioIn
+    p = _pdef()
+    payload = UpdatePortfolioIn(
+        name=p.name, description=p.description,
+        method=p.method, ratio=p.ratio, lookback_days=p.lookback_days,
+        start_date=p.start_date, benchmark_key=p.benchmark_key,
+        max_weight=p.max_weight, rebalance_band=p.rebalance_band,
+        risk_free_rate=p.risk_free_rate,
+        fee_rate=p.fee_rate, slippage_rate=p.slippage_rate,
+        stamp_duty_rate=p.stamp_duty_rate,
+        assets=[{"symbol": a["symbol"], "source": a["source"], "quadrant": a["quadrant"]}
+                for a in p.assets],
+    )
+    assert payload.fee_rate == 0.00015
+    assert payload.slippage_rate == 0.00015
+    assert payload.stamp_duty_rate == 0.0005
+    c = canonical_params(p)
+    assert c["fee_rate"] == payload.fee_rate == 0.00015
+    assert c["slippage_rate"] == payload.slippage_rate == 0.00015
+    assert c["stamp_duty_rate"] == payload.stamp_duty_rate == 0.0005
+    assert is_params_stale(c, c) is False
+    assert diff_payload(p, payload) == set()
+
+    data = payload.model_dump()
+    data["fee_rate"] = 0.00015000000001
+    payload_eps = UpdatePortfolioIn(**data)
+    assert payload_eps.fee_rate == 0.00015
+    assert diff_payload(p, payload_eps) == set()
 
 
 def test_diff_payload_detects_band_and_name():

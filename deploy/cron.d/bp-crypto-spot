@@ -1,0 +1,1 @@
+10 5,9 * * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-crypto-spot.lock timeout 900 nice -n 12 ionice -c2 -n7 .venv/bin/python -m bp_ingest run --symbols BTC-USD DX-Y.NYB GC=F AU0 标普500 纳斯达克 >> /var/log/bp-crypto-spot.log 2>&1

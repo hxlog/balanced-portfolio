@@ -7,7 +7,19 @@ export default function robots(): MetadataRoute.Robots {
     rules: [
       {
         userAgent: "*",
-        allow: ["/", "/valuation", "/valuation/", "/crypto", "/crypto-futures", "/cffex", "/methodology"],
+        allow: [
+          "/",
+          "/index-valuation",
+          "/index-valuation/",
+          "/crypto",
+          "/cffex",
+          "/macro",
+          "/methodology",
+          "/mcp",
+          "/assets",
+          "/data-health",
+          "/data-dictionary",
+        ],
         disallow: ["/admin", "/api/", "/builder", "/dashboard"],
       },
     ],

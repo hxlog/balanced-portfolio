@@ -1,5 +1,5 @@
 /**
- * `/valuation/[code]` 指数详情页的前端类型。
+ * `/index-valuation/[code]` 指数详情页的前端类型。
  *
  * 单位约定沿用 `valuation-types.ts`：
  * - `pct` 为 0~100 百分数（与 DB/API 一致），展示层直接加 `%`。
@@ -54,10 +54,23 @@ export interface DetailTrackerFund {
   ytd: number | null;
   ann_vol_1y: number | null;
   max_dd_1y: number | null;
+  /** 仅在 tracking_status='ok' 且 tracking_samples>0 时有值；否则映射为 null。 */
   tracking_error_1y: number | null;
+  /** 仅在 tracking_status='ok' 且 tracking_samples>0 时有值；否则映射为 null。 */
   info_ratio_1y: number | null;
   risk_ret_3y_ann: number | null;
   risk_ret_5y_ann: number | null;
+  /** 跟踪基准（可选兼容字段）。 */
+  benchmark?: string | null;
+  /** 最新基金规模截至日期（可选兼容字段）。 */
+  fund_scale_as_of?: string | null;
+  /** 跟踪误差/信息比率的证据区间与样本（可选兼容字段）。 */
+  tracking_start?: string | null;
+  tracking_end?: string | null;
+  tracking_samples?: number | null;
+  tracking_status?: string | null;
+  /** 基准口径说明（可选兼容字段）。 */
+  benchmark_basis?: string | null;
   /**
    * 该指数跟踪基金风险指标（TE/波动/回撤）的更新批次时间；后端字段缺失时为 null。
    * 注意：后端不返回「单只基金风险指标净值截止日」，故不设 risk_as_of 死字段。
@@ -100,6 +113,12 @@ export interface ValuationDetailData {
   income_method: string | null;
   weight_method: string | null;
   intro: string | null;
+  /** 编制方法摘要（可选兼容字段）。 */
+  methodology_summary?: string | null;
+  /** 仅保留已知官方发行方域名的 https PDF 链接。 */
+  methodology_url?: string | null;
+  /** 编制方法核验时间（可选兼容字段）。 */
+  methodology_checked_at?: string | null;
   trade_date: string | null;
   /** 申万一级行业（宽基为 null）。 */
   industry: string | null;
@@ -154,6 +173,8 @@ export interface ValuationHistoryPoint {
   trade_date: string;
   /** 指标值（PE/PB 为倍数，股息率/ERP 为百分数点）。 */
   value: number;
+  /** 同一交易日真实收盘；缺失为 null，不补前值。 */
+  close?: number | null;
 }
 
 /** history 接口映射后的数据。 */

@@ -1,0 +1,30 @@
+/* V1 · Quiet Sky（安静天空）—— 推荐
+ * 在 docs/design-system.md 上直接精炼：白底 + sky 蓝主色 + 深色模式；
+ * 1px 细线分隔、14px 卡片圆角 / 8px 控件圆角、Geist 西文 + 中文回落；
+ * 参照 Vercel/OpenAI 的留白、字体层级与克制动效（150–300ms，无弹跳）。
+ * 与 base.css 的默认 token 一致，仅做几处收紧。 */
+
+:root {
+  --radius-card: 14px;
+  --radius-ctl: 8px;
+}
+
+/* 主操作保持 sky-600；次级操作只描边不填充，页面里只留一种强调色 */
+.btn.primary { background: var(--primary); border-color: var(--primary); }
+
+/* 指标卡与图表卡：去掉一切阴影，只用 1px 边框区分层级 */
+.panel { box-shadow: none; }
+
+/* 分段控件：白底 chip 浮在浅灰轨道上（Vercel 式） */
+.seg { background: var(--bg-subtle); }
+.seg button[aria-pressed="true"] { background: var(--card); }
+
+/* 标题紧排 */
+.pagehead h1 { letter-spacing: -0.025em; }
+.panel-head h2 { letter-spacing: -0.012em; }
+
+/* 表格首列加粗，数字保持等宽 */
+.tbl td.num { font-size: 12.5px; }
+
+/* 热力格子与散点图保持 hover 的 1px 抬升 */
+.heat-cell:hover { box-shadow: 0 1px 0 var(--border); }

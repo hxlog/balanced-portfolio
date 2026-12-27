@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -198,6 +200,54 @@ def ensure_admin() -> None:
         conn.commit()
 
 
+# Redis 不可用时的进程内失败计数兜底（key -> (count, expire_ts)）；防止限流 fail-open。
+_LOGIN_FAIL_FALLBACK: dict[str, tuple[int, float]] = {}
+_LOGIN_FAIL_LOCK = threading.Lock()
+
+
+def _bump_login_fail(key: str, ttl_seconds: int = 900) -> int:
+    count = cache.incr_with_ttl(key, ttl_seconds)
+    if count > 0:
+        return count
+    now = time.time()
+    with _LOGIN_FAIL_LOCK:
+        for stale in [k for k, (_, exp) in _LOGIN_FAIL_FALLBACK.items() if exp <= now]:
+            _LOGIN_FAIL_FALLBACK.pop(stale, None)
+        current, exp = _LOGIN_FAIL_FALLBACK.get(key, (0, now + ttl_seconds))
+        current += 1
+        _LOGIN_FAIL_FALLBACK[key] = (current, exp)
+        return current
+
+
+def _peek_login_fail(key: str) -> int:
+    """读取失败计数（不递增）；用于在执行 bcrypt/TOTP 校验之前拦截已超限的尝试。"""
+    count = cache.get_count(key)
+    if count > 0:
+        return count
+    now = time.time()
+    with _LOGIN_FAIL_LOCK:
+        current, exp = _LOGIN_FAIL_FALLBACK.get(key, (0, 0.0))
+        return current if exp > now else 0
+
+
+def _login_fail_limited(email_key: str, ip_key: str, otp_key: Optional[str] = None) -> bool:
+    if _peek_login_fail(ip_key) > 20 or _peek_login_fail(email_key) > 10:
+        return True
+    if otp_key is not None and _peek_login_fail(otp_key) > 10:
+        return True
+    return False
+
+
+def _clear_login_fail(key: str) -> None:
+    """登录成功后清除该账号的失败计数（保留 IP 计数防止跨账号探测）。"""
+    try:
+        cache.delete(key)
+    except Exception:  # noqa: BLE001 - 清理失败不影响登录
+        pass
+    with _LOGIN_FAIL_LOCK:
+        _LOGIN_FAIL_FALLBACK.pop(key, None)
+
+
 def user_exists(email: str) -> bool:
     return get_user_by_email(email) is not None
 
@@ -229,11 +279,19 @@ def authenticate_login(
 
     人机验证已改为 TOTP 两步验证(China-friendly, 无境外依赖); 暴力破解由 Redis 限流防护。
     已开启 TOTP 的用户需提供 otp_code; 管理员若尚未绑定, 登录后由前端强制引导绑定。
+    失败计数在校验（bcrypt/TOTP）之前先检查：超限后不再执行任何凭据校验，直接 429。
     """
     email = email.strip().lower()
+    ip_key = f"login:fail:ip:{ip or 'unknown'}"
+    email_key = f"login:fail:email:{email}"
+    otp_key = f"login:fail:otp:{email}"
+
+    if _login_fail_limited(email_key, ip_key):
+        raise HTTPException(429, "登录尝试过于频繁, 请稍后再试")
+
     if not authenticate(email, password):
-        ip_fail = cache.incr_with_ttl(f"login:fail:ip:{ip or 'unknown'}", 900)
-        email_fail = cache.incr_with_ttl(f"login:fail:email:{email}", 900)
+        ip_fail = _bump_login_fail(ip_key)
+        email_fail = _bump_login_fail(email_key)
         if ip_fail > 20 or email_fail > 10:
             raise HTTPException(429, "登录尝试过于频繁, 请稍后再试")
         raise HTTPException(401, "邮箱或密码不正确")
@@ -249,9 +307,18 @@ def authenticate_login(
                 if row and row[0]:
                     if not otp_code:
                         return {"requires_2fa": True, "email": email}
+                    if _login_fail_limited(email_key, ip_key, otp_key):
+                        raise HTTPException(429, "登录尝试过于频繁, 请稍后再试")
                     if not row[1] or not pyotp.TOTP(row[1]).verify(otp_code, valid_window=1):
+                        # 错误 TOTP 同样计入失败次数（否则已知密码即可无限暴力 6 位动态码）。
+                        otp_fail = _bump_login_fail(otp_key)
+                        ip_fail = _bump_login_fail(ip_key)
+                        if otp_fail > 10 or ip_fail > 20:
+                            raise HTTPException(429, "登录尝试过于频繁, 请稍后再试")
                         raise HTTPException(401, "二次验证码不正确")
 
+    _clear_login_fail(email_key)
+    _clear_login_fail(otp_key)
     return {"token": create_token(email), "email": email}
 
 

@@ -44,7 +44,6 @@ import {
 } from "@/lib/asset-range";
 import { basketErrorMessage, listStockIndustries, searchStocks } from "@/lib/basket-api";
 import {
-  BASKET_ADJUST_LABEL,
   BASKET_CATEGORY_FILTERS,
   BASKET_MAX_ASSETS,
   STOCK_SOURCE,
@@ -80,12 +79,12 @@ export function BasketAssets({
   readOnly?: boolean;
 }) {
   return (
-    <Card>
+    <Card className="border-border/80">
       <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
-          <CardTitle className="text-base">篮子成分</CardTitle>
+          <CardTitle className="text-base tracking-tight">篮子成分</CardTitle>
           <CardDescription>
-            {items.length} / {BASKET_MAX_ASSETS} 项 · 回测统一使用后复权 hfq（分红再投，价格连续）
+            {items.length} / {BASKET_MAX_ASSETS} 项 · 目标权重由优化方法自动计算
           </CardDescription>
         </div>
         <div className="flex w-full gap-2 sm:w-auto">
@@ -121,7 +120,7 @@ export function BasketAssets({
             <div>
               <p className="text-sm font-medium">先放入几个资产</p>
               <p className="mt-1 text-xs text-muted-foreground">
-                从现有资产池选择，或搜索全 A 股；股票选中即按后复权 hfq 口径加入。
+                从现有资产池选择，或搜索全 A 股；选中后加入篮子。
               </p>
             </div>
             <div className="flex gap-2">
@@ -146,7 +145,7 @@ export function BasketAssets({
               return (
                 <div
                   key={item.key}
-                  className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-border bg-background px-3 py-2.5"
+                  className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-border/80 bg-background/80 px-3 py-3 transition-colors hover:border-primary/20"
                 >
                   <span className="w-5 shrink-0 text-xs tabular-nums text-muted-foreground">
                     {index + 1}
@@ -170,10 +169,11 @@ export function BasketAssets({
                       )}
                       {awaitingData && (
                         <Badge
-                          variant="secondary"
-                          className="shrink-0 px-1.5 font-normal text-muted-foreground"
+                          variant="outline"
+                          className="shrink-0 border-warning/40 px-1.5 font-normal text-warning"
+                          title="资产池中尚无清洗后的可用行情"
                         >
-                          待拉取
+                          暂无行情
                         </Badge>
                       )}
                     </div>
@@ -188,14 +188,6 @@ export function BasketAssets({
                       )}
                     </div>
                   </div>
-
-                  <Badge
-                    variant="outline"
-                    className="shrink-0 border-border px-1.5 font-normal text-muted-foreground"
-                    title="清洗行情唯一回测口径：后复权（分红再投，价格连续）"
-                  >
-                    {BASKET_ADJUST_LABEL}
-                  </Badge>
 
                   {!item.inPool && canManageAssets && (
                     <Button
@@ -401,7 +393,6 @@ export function AssetPoolDialog({
                   <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
                     <span className="font-mono">{asset.symbol}</span>
                     {asset.vendor && <span>{asset.vendor}</span>}
-                    {asset.source.startsWith("stock_") && <span>后复权 hfq</span>}
                   </div>
                 </div>
                 <span
@@ -534,7 +525,7 @@ export function StockSearchDialog({
         <DialogHeader className="shrink-0">
           <DialogTitle>搜索 A 股</DialogTitle>
           <DialogDescription>
-            全 A 股主数据 · 选中即加入篮子 · 回测口径 = 后复权 hfq（保持历史价格连续）
+            全 A 股主数据 · 选中即加入篮子；未接入行情时可在篮子成分中接入。
           </DialogDescription>
         </DialogHeader>
 
@@ -631,12 +622,6 @@ export function StockSearchDialog({
                       {stock.industry_l1 && <span>{stock.industry_l1}</span>}
                     </div>
                   </div>
-                  <span
-                    className="hidden shrink-0 text-[11px] text-muted-foreground sm:inline"
-                    title="后复权 hfq：以上市首日为基准复权，分红再投，回测唯一口径"
-                  >
-                    后复权 hfq
-                  </span>
                 </button>
               );
             })}
@@ -648,7 +633,7 @@ export function StockSearchDialog({
                 输入股票代码或名称，或按行业筛选
               </p>
               <p className="text-xs text-muted-foreground">
-                股票行情由新浪主源、腾讯备源接入，回测使用后复权 hfq。
+                股票行情由新浪主源、腾讯备源接入；未接入的股票需先接入行情。
               </p>
             </div>
           )}
@@ -673,7 +658,7 @@ export function StockSearchDialog({
           <span className="text-xs text-muted-foreground">
             {enabled && total > 0
               ? `共 ${total} 条${total > rows.length ? `，显示前 ${rows.length} 条` : ""}`
-              : "回测口径 = 后复权 hfq（历史价格连续）"}
+              : "选中即加入篮子"}
           </span>
           <Button variant="ghost" onClick={close}>
             完成
@@ -689,10 +674,10 @@ export function notifyStockAdded(
   stock: StockSearchItem,
   inPool: boolean,
 ): void {
-  toast.success(`${stock.name} 已加入篮子 · 回测口径 = 后复权 hfq`, {
+  toast.success(`${stock.name} 已加入篮子`, {
     id: "basket-stock-add",
     description: inPool
       ? undefined
-      : "该股票尚未接入行情，回测前需在左侧点「接入」拉取历史数据",
+      : "该股票尚未接入行情，回测前需先点「接入」拉取历史数据",
   });
 }

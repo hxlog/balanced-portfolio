@@ -88,13 +88,13 @@ def test_parse_kline_payload() -> None:
     assert first.adjust == "hfq"
 
 
-def test_qfq_request_and_bounded_response() -> None:
+def test_hfq_request_and_bounded_response() -> None:
     channel = FakeChannel([FakeResponse(payload=KLINE_PAYLOAD)])
     day = date(2026, 11, 23)
-    rows = fetch_kline(channel, "600036", "qfq", day, day)
-    assert channel.calls[0][1]["fqt"] == "1"
+    rows = fetch_kline(channel, "600036", "hfq", day, day)
+    assert channel.calls[0][1]["fqt"] == "2"
     assert "f59" in channel.calls[0][1]["fields2"]
-    assert [(row.adjust, row.close) for row in rows] == [("qfq", 43.26)]
+    assert [(row.adjust, row.close) for row in rows] == [("hfq", 43.26)]
 
 
 def test_fetch_kline_requires_relay_channel() -> None:

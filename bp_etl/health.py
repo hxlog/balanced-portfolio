@@ -105,9 +105,12 @@ def record_source_health(
 def record_issues(conn, issues: Sequence[QualityIssue]) -> int:
     if not issues:
         return 0
+    # 同一 (dataset, symbol, trade_date, kind) 的 open 问题只保留一条（ddl/108 部分唯一索引）；
+    # resolved 后的历史问题可再次出现并重新打开新行，保留审计轨迹。
     sql = (
         "INSERT INTO bp_etl_quality_issue (dataset, symbol, trade_date, kind, severity, detail)"
         " VALUES (%s, %s, %s, %s, %s, %s)"
+        " ON CONFLICT (dataset, symbol, trade_date, kind) WHERE resolved_at IS NULL DO NOTHING"
     )
     payload = [
         (
@@ -161,6 +164,49 @@ def upsert_backlog(
     with conn.cursor() as cur:
         cur.executemany(sql, payload)
     return len(payload)
+
+
+def ensure_backlog_date(
+    conn,
+    dataset: str,
+    trade_date: date,
+    adjust: str,
+    reason: str,
+    next_retry_at: datetime,
+) -> None:
+    """为「从未成功过、也从未尝试过」的缺失交易日登记 dataset 级 backlog。
+
+    背景：`run_due` 只瞄准最新确认日；某天服务故障（内存门/崩溃）漏掉的日期从未被
+    尝试过，`_persist` 也就不会为它写 backlog 行 → 永久空洞。重放前先登记一行
+    scope='dataset'，失败后由 `run_backlog` 跨轮/跨日继续重试；成功时
+    `clear_backlog(conn, dataset, trade_date, adjust)` 会连同该行一起清掉。
+    幂等：ON CONFLICT DO NOTHING（已有该日期的行则不动）。
+    """
+    sql = (
+        "INSERT INTO bp_etl_backlog (dataset, trade_date, adjust, scope, symbol, reason, attempts, next_retry_at)"
+        " VALUES (%s, %s, %s, 'dataset', '', %s, 0, %s)"
+        " ON CONFLICT (dataset, trade_date, adjust, scope, symbol) DO NOTHING"
+    )
+    with conn.cursor() as cur:
+        cur.execute(sql, (dataset, trade_date, adjust, reason, next_retry_at))
+
+
+def touch_backlog_date(
+    conn, dataset: str, trade_date: date, adjust: str, next_retry_at: datetime
+) -> None:
+    """推进 dataset 级 backlog 行的重试时间（退避），避免失败后每个常驻轮次（60s）立刻重试。
+
+    `_persist` 的 symbol 行由 `upsert_backlog` 更新 attempts/next_retry_at；但
+    `ensure_backlog_date` 写入的 scope='dataset' 行不在其中——若不更新，
+    `due_backlog_dates` 取 min(next_retry_at) 永远到期，退避失效。
+    """
+    sql = (
+        "UPDATE bp_etl_backlog SET attempts = attempts + 1,"
+        " next_retry_at = %s, updated_at = now()"
+        " WHERE dataset = %s AND trade_date = %s AND adjust = %s AND scope = 'dataset'"
+    )
+    with conn.cursor() as cur:
+        cur.execute(sql, (next_retry_at, dataset, trade_date, adjust))
 
 
 def due_backlog(

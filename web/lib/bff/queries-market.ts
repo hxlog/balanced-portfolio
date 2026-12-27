@@ -2,18 +2,12 @@ import { and, asc, desc, eq, gte, ilike, lte, or, sql } from "drizzle-orm";
 import { db } from "@/lib/db";
 import {
   bpAssetCoverage,
-  bpCryptoCorrDaily,
-  bpCryptoFactorIcDaily,
-  bpCryptoMeta,
-  bpCryptoOiDaily,
-  bpCryptoPriceDaily,
-  bpCryptoTopRatioHistory,
+  bpCryptoIcPublished,
   bpEtfMaster,
   bpFundMaster,
   bpIndexAlias,
   bpIndexConfig,
   bpIndexMaster,
-  bpMacroSeries,
   bpOtcDeal,
   bpStockMaster,
   bpTradingCalendar,
@@ -31,224 +25,77 @@ function isoDate(v: unknown): string | null {
   return String(v).slice(0, 10);
 }
 
-export async function queryCryptoAnalytics(days = 365) {
-  const safeDays = Math.min(730, Math.max(30, Math.trunc(days)));
-  const cutoffDate = new Date(Date.now() - safeDays * 86400_000)
-    .toISOString()
-    .slice(0, 10);
+function mapPublishedIc(r: {
+  asOf: unknown; asset: string; factorName: string; horizonDays: number;
+  rankIc: number | null; pearsonIc: number | null; icir: number | null;
+  tStat: number | null; pValue: number | null; sampleN: number | null;
+  windowDays: number | null; labelMaturedAt: unknown;
+}) {
+  return {
+    as_of: isoDate(r.asOf),
+    asset: r.asset,
+    factor_name: r.factorName,
+    horizon_days: r.horizonDays,
+    rank_ic: num(r.rankIc),
+    pearson_ic: num(r.pearsonIc),
+    icir: num(r.icir),
+    t_stat: num(r.tStat),
+    p_value: num(r.pValue),
+    sample_n: r.sampleN == null ? null : Number(r.sampleN),
+    window_days: r.windowDays == null ? null : Number(r.windowDays),
+    label_matured_at: isoDate(r.labelMaturedAt),
+  };
+}
 
-  // 1) Binance OI & Top-Trader daily series
-  const oiRows = await db
-    .select()
-    .from(bpCryptoOiDaily)
-    .where(gte(bpCryptoOiDaily.tradeDate, cutoffDate))
-    .orderBy(asc(bpCryptoOiDaily.tradeDate));
-
-  const oiByAsset: Record<
-    string,
-    Array<{
-      trade_date: string;
-      oi_contracts: number | null;
-      oi_notional_usd: number | null;
-      top_account_ratio: number | null;
-      top_position_ratio: number | null;
-      long_short_account_ratio: number | null;
-      funding_rate_avg: number | null;
-      close_price: number | null;
-    }>
-  > = {};
-  for (const r of oiRows) {
-    const arr = oiByAsset[r.asset] ?? [];
-    arr.push({
-      trade_date: isoDate(r.tradeDate)!,
-      oi_contracts: r.oiContracts ?? null,
-      oi_notional_usd: r.oiNotionalUsd ?? null,
-      top_account_ratio: r.topAccountRatio ?? null,
-      top_position_ratio: r.topPositionRatio ?? null,
-      long_short_account_ratio: r.longShortAccountRatio ?? null,
-      funding_rate_avg: r.fundingRateAvg ?? null,
-      close_price: r.closePrice ?? null,
-    });
-    oiByAsset[r.asset] = arr;
-  }
-
-  // 2) Top-trader high-frequency ratio history (recent 14d for BTCUSDT / ETHUSDT)
-  const ratioCutoff = new Date(Date.now() - 14 * 86400_000);
-  const topRatioRows = await db
-    .select({
-      contractCode: bpCryptoTopRatioHistory.contractCode,
-      ts: bpCryptoTopRatioHistory.ts,
-      topAccountRatio: bpCryptoTopRatioHistory.topAccountRatio,
-      topPositionRatio: bpCryptoTopRatioHistory.topPositionRatio,
-    })
-    .from(bpCryptoTopRatioHistory)
-    .where(gte(bpCryptoTopRatioHistory.ts, ratioCutoff))
-    .orderBy(asc(bpCryptoTopRatioHistory.ts))
-    .limit(1000);
-
-  // 3) Forward-return Rank IC / ICIR table
-  const latestIcDateRows = await db
-    .select({ maxAsOf: sql<string | null>`max(${bpCryptoFactorIcDaily.asOf})` })
-    .from(bpCryptoFactorIcDaily);
-  const latestIcAsOf = latestIcDateRows[0]?.maxAsOf ?? null;
-
-  const factorIcLatest = latestIcAsOf
+/**
+ * 公开加密因子 IC 契约（/api/bff/crypto/ic）：只读已审批发布视图 bp_crypto_ic_published，
+ * 返回最新 as_of 快照（latest）与窗口内历史（history，升序）。视图为空时返回空数组。
+ */
+export async function queryCryptoIc(days = 365) {
+  const safeDays = Math.min(1095, Math.max(30, Math.trunc(days)));
+  const cutoffDate = new Date(Date.now() - safeDays * 86400_000).toISOString().slice(0, 10);
+  const latestDateRows = await db
+    .select({ maxAsOf: sql<string | null>`max(${bpCryptoIcPublished.asOf})` })
+    .from(bpCryptoIcPublished);
+  const latestAsOf = latestDateRows[0]?.maxAsOf ?? null;
+  const latest = latestAsOf
     ? await db
         .select()
-        .from(bpCryptoFactorIcDaily)
-        .where(eq(bpCryptoFactorIcDaily.asOf, latestIcAsOf))
+        .from(bpCryptoIcPublished)
+        .where(eq(bpCryptoIcPublished.asOf, latestAsOf))
         .orderBy(
-          bpCryptoFactorIcDaily.asset,
-          bpCryptoFactorIcDaily.factorName,
-          bpCryptoFactorIcDaily.horizonDays,
+          asc(bpCryptoIcPublished.asset),
+          asc(bpCryptoIcPublished.factorName),
+          asc(bpCryptoIcPublished.horizonDays),
         )
+        .limit(500)
     : [];
-
-  const factorIcHistory = await db
+  // 每个 as_of 最多 2 资产 × 4 因子 × 4 期限 = 32 行；按请求天数动态定上限（留 25% 余量），
+  // 避免固定 2000 行只覆盖约 2 个月却在 days=365 时静默丢历史。超限时显式返回 truncated。
+  const maxRows = Math.min(60000, Math.ceil(safeDays * 32 * 1.25) + 128);
+  const historyDesc = await db
     .select()
-    .from(bpCryptoFactorIcDaily)
-    .where(gte(bpCryptoFactorIcDaily.asOf, cutoffDate))
-    .orderBy(asc(bpCryptoFactorIcDaily.asOf))
-    .limit(1200);
-
-  // 4) 5m futures snapshot latest per contract + funding
-  const snapshotRes = await db.execute<{
-    contract_code: string;
-    base_asset: string;
-    oi_notional_rank: number | null;
-    captured_at: string;
-    mark_price: number | null;
-    index_price: number | null;
-    oi_contracts: number | null;
-    oi_notional: number | null;
-    long_short_ratio: number | null;
-    taker_buy_sell_ratio: number | null;
-    basis_pct: number | null;
-    top_account_ratio: string | null;
-    top_position_ratio: string | null;
-    funding_rate: string | null;
-  }>(sql`
-    SELECT DISTINCT ON (s.contract_code)
-           s.contract_code, c.base_asset, c.oi_notional_rank,
-           s.captured_at, s.mark_price, s.index_price,
-           s.oi_contracts, s.oi_notional, s.long_short_ratio,
-           s.taker_buy_sell_ratio, s.basis_pct,
-           s.top_account_ratio, s.top_position_ratio,
-           f.funding_rate
-    FROM bp_crypto_futures_snapshot_5m s
-    JOIN bp_crypto_contract c USING (contract_code)
-    LEFT JOIN LATERAL (
-      SELECT fh.funding_rate
-      FROM bp_crypto_funding_history fh
-      WHERE fh.contract_code = s.contract_code
-      ORDER BY fh.funding_time DESC
-      LIMIT 1
-    ) f ON TRUE
-    WHERE c.is_active
-    ORDER BY s.contract_code, s.captured_at DESC
-    LIMIT 40
-  `);
-
-  // 5) Rolling correlations + BTC/DXY prices + meta
-  const [metaRows, corrRows, priceRows, macroDxyRows] = await Promise.all([
-    db.select().from(bpCryptoMeta),
-    db
-      .select()
-      .from(bpCryptoCorrDaily)
-      .where(gte(bpCryptoCorrDaily.tradeDate, cutoffDate))
-      .orderBy(asc(bpCryptoCorrDaily.tradeDate)),
-    db
-      .select()
-      .from(bpCryptoPriceDaily)
-      .where(gte(bpCryptoPriceDaily.tradeDate, cutoffDate))
-      .orderBy(asc(bpCryptoPriceDaily.tradeDate)),
-    db
-      .select()
-      .from(bpMacroSeries)
-      .where(
-        and(
-          or(
-            eq(bpMacroSeries.seriesCode, "dxy"),
-            eq(bpMacroSeries.seriesCode, "DX-Y.NYB"),
-          ),
-          gte(bpMacroSeries.tradeDate, cutoffDate),
-        ),
-      )
-      .orderBy(asc(bpMacroSeries.tradeDate)),
-  ]);
-
-  const meta = Object.fromEntries(metaRows.map((m) => [m.key, m.value]));
-
+    .from(bpCryptoIcPublished)
+    .where(gte(bpCryptoIcPublished.asOf, cutoffDate))
+    .orderBy(desc(bpCryptoIcPublished.asOf))
+    .limit(maxRows + 1);
+  const truncated = historyDesc.length > maxRows;
+  const kept = truncated ? historyDesc.slice(0, maxRows) : historyDesc;
   return {
-    oi_daily: oiByAsset,
-    top_ratio_history: topRatioRows.map((r) => ({
-      contract_code: r.contractCode,
-      ts: r.ts instanceof Date ? r.ts.toISOString() : String(r.ts),
-      top_account_ratio: num(r.topAccountRatio),
-      top_position_ratio: num(r.topPositionRatio),
-    })),
-    factor_ic: {
-      as_of: isoDate(latestIcAsOf),
-      latest: factorIcLatest.map((r) => ({
-        as_of: isoDate(r.asOf),
-        asset: r.asset,
-        factor_name: r.factorName,
-        horizon_days: r.horizonDays,
-        rank_ic: r.rankIc,
-        pearson_ic: r.pearsonIc,
-        icir: r.icir,
-        t_stat: r.tStat,
-        p_value: r.pValue,
-        sample_n: r.sampleN,
-        window_days: r.windowDays,
-      })),
-      history: factorIcHistory.map((r) => ({
-        as_of: isoDate(r.asOf),
-        asset: r.asset,
-        factor_name: r.factorName,
-        horizon_days: r.horizonDays,
-        rank_ic: r.rankIc,
-        icir: r.icir,
-      })),
-    },
-    futures_contracts: (snapshotRes.rows ?? []).map((r) => ({
-      contract_code: r.contract_code,
-      base_asset: r.base_asset,
-      oi_notional_rank: r.oi_notional_rank,
-      captured_at: r.captured_at,
-      mark_price: r.mark_price,
-      index_price: r.index_price,
-      oi_contracts: r.oi_contracts,
-      oi_notional: r.oi_notional,
-      long_short_ratio: r.long_short_ratio,
-      taker_buy_sell_ratio: r.taker_buy_sell_ratio,
-      basis_pct: r.basis_pct,
-      top_account_ratio: num(r.top_account_ratio),
-      top_position_ratio: num(r.top_position_ratio),
-      funding_rate: num(r.funding_rate),
-    })),
-    correlations: corrRows.map((c) => ({
-      trade_date: isoDate(c.tradeDate),
-      pair_key: c.pairKey,
-      asset_a: c.assetA,
-      asset_b: c.assetB,
-      method: c.method,
-      corr_3m: num(c.corr3m),
-      corr_6m: num(c.corr6m),
-      corr_9m: num(c.corr9m),
-      corr_12m: num(c.corr12m),
-    })),
-    prices: priceRows.map((p) => ({
-      trade_date: isoDate(p.tradeDate),
-      symbol: p.symbol,
-      close: num(p.close),
-    })),
-    dxy_macro: macroDxyRows.map((m) => ({
-      trade_date: isoDate(m.tradeDate),
-      series_code: m.seriesCode,
-      value: num(m.value),
-    })),
-    meta,
+    as_of: isoDate(latestAsOf),
+    latest: latest.map(mapPublishedIc),
+    history: kept.slice().reverse().map((r) => {
+      const m = mapPublishedIc(r);
+      return {
+        as_of: m.as_of,
+        asset: m.asset,
+        factor_name: m.factor_name,
+        horizon_days: m.horizon_days,
+        rank_ic: m.rank_ic,
+        icir: m.icir,
+      };
+    }),
+    truncated,
   };
 }
 
@@ -383,7 +230,7 @@ export async function queryAssetsLazySearch(params: {
   const category = (params.category ?? "").trim().toLowerCase() || null;
   const market = (params.market ?? "").trim().toUpperCase() || null;
   const industry = (params.industry ?? "").trim() || null;
-  const adjust = ["bfq", "qfq", "hfq"].includes((params.adjust ?? "").toLowerCase())
+  const adjust = ["bfq", "hfq"].includes((params.adjust ?? "").toLowerCase())
     ? (params.adjust as string).toLowerCase()
     : "bfq";
   const limit = Math.min(30, Math.max(1, Math.trunc(params.limit ?? 30)));
@@ -442,7 +289,7 @@ export async function queryAssetsLazySearch(params: {
         market: r.market,
         sub_category: r.industryL1,
         last_date: isoDate(r.lastDate),
-        adjust_modes: r.adjustModes ?? ["bfq", "qfq", "hfq"],
+        adjust_modes: r.adjustModes ?? ["bfq", "hfq"],
       });
     }
   }

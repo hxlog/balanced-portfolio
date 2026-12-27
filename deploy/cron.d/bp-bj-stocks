@@ -1,0 +1,2 @@
+# 北交所个股日更（新浪日K + hfq 因子；腾讯/东财对 BJ 不可用）——近 45 天窗口增量
+40 16 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-bj-stocks.lock timeout 900 nice -n 12 ionice -c2 -n7 .venv/bin/python -m scripts.backfill_bj_stocks --start $(date -d '45 days ago' +\%F) --end $(date +\%F) --apply --workers 4 >> /var/log/bp-bj-stocks.log 2>&1

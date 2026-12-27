@@ -6,10 +6,13 @@
 """
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time as dtime
+from typing import Any, Sequence
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, "/opt/balanced-portfolio")
 
@@ -20,6 +23,7 @@ from bp_ingest.db import QuoteRow, connect, upsert_quotes
 from bp_ingest.http_session import install_hardened_session
 
 SOURCE = "cn_index_xueqiu"
+CN = ZoneInfo("Asia/Shanghai")
 HOME = "https://xueqiu.com/about"
 KLINE = "https://stock.xueqiu.com/v5/stock/chart/kline.json"
 UA = (
@@ -96,8 +100,12 @@ def to_rows(symbol: str, items: list[dict]) -> list[QuoteRow]:
         if ts is None or close is None:
             continue
         try:
-            trade_date = datetime.fromtimestamp(int(ts) / 1000, tz=timezone.utc).date()
+            trade_date = datetime.fromtimestamp(int(ts) / 1000, tz=CN).date()
         except Exception:  # noqa: BLE001
+            continue
+        if trade_date.isoweekday() >= 6:
+            # 指数均为工作日交易；周末行只会来自时间戳/时区错位（旧 UTC 版曾把周一
+            # 记成周日，44k 行错位数据），按定义丢弃。
             continue
         rows.append(
             QuoteRow(
@@ -121,27 +129,102 @@ def to_rows(symbol: str, items: list[dict]) -> list[QuoteRow]:
     return rows
 
 
-def main() -> int:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="雪球指数行情回填")
+    parser.add_argument(
+        "--date", default=None,
+        help="只补指定交易日（YYYY-MM-DD）缺行的 tracked 指数（官方源未发布/被限流时）",
+    )
+    parser.add_argument(
+        "--symbols-file", default=None,
+        help="只回填文件中的 symbol（每行一个）——用于按备份表精确重建（如修复错位数据）",
+    )
+    return parser.parse_args(argv)
+
+
+def filter_target(rows: list[QuoteRow], target: date | None) -> list[QuoteRow]:
+    if target is None:
+        return rows
+    return [row for row in rows if row.trade_date == target]
+
+
+def missing_on_date(cur: Any, target: date) -> list[tuple[str, str]]:
+    """bp_index_master 中 is_tracked 且 target 日无任何 bfq 行情的指数。"""
+    cur.execute(
+        "SELECT m.index_code, coalesce(m.name, '') FROM bp_index_master m"
+        " WHERE m.is_tracked = TRUE AND m.market IN ('CSI','SH','SZ','HK')"
+        " AND NOT EXISTS (SELECT 1 FROM bp_index_quote_daily q"
+        "   WHERE q.symbol = m.index_code AND q.adjust = 'bfq' AND q.trade_date = %s)"
+        " ORDER BY m.index_code",
+        (target,),
+    )
+    return [(row[0], row[1] or "") for row in cur.fetchall()]
+
+
+def load_symbols_file(path: str) -> list[str]:
+    with open(path, encoding="utf-8") as handle:
+        return list(dict.fromkeys(line.strip() for line in handle if line.strip()))
+
+
+CLOSE_CONFIRM = dtime(15, 10)
+
+
+def date_is_confirmed(target: date, now: datetime | None = None) -> bool:
+    """目标交易日是否已收盘确认：未来日期或当日 15:10（CST）前不接受（盘中今日行不入库）。"""
+    wall = now or datetime.now(CN)
+    if target > wall.date():
+        return False
+    if target == wall.date() and wall.timetz().replace(tzinfo=None) < CLOSE_CONFIRM:
+        return False
+    return True
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    target = date.fromisoformat(args.date) if args.date else None
+    symbols_file = load_symbols_file(args.symbols_file) if args.symbols_file else None
+    if target is not None and not date_is_confirmed(target):
+        print("target date not confirmed (before 15:10 CST or in the future):", target, flush=True)
+        return 2
     setup_logging()
     install_hardened_session()
     app = load_config()
     session = make_session()
+    names: dict[str, str] = {}
     with connect(app.db) as conn, conn.cursor() as cur:
-        cur.execute(
-            "select symbol from bp_index_config"
-            " where is_deleted = 0 and category = %s and index_code is not null"
-            " order by symbol",
-            ("index",),
-        )
-        symbols = [row[0] for row in cur.fetchall()]
-        names: dict[str, str] = {}
-        cur.execute("select symbol, name from bp_index_config where is_deleted = 0 and category = %s", ("index",))
-        for row in cur.fetchall():
-            names[row[0]] = row[1] or ""
-        cur.execute("select distinct symbol from bp_index_quote_daily where adjust = %s", ("bfq",))
-        have = {row[0] for row in cur.fetchall()}
-    missing = symbols if ALL_SYMBOLS else [symbol for symbol in symbols if symbol not in have]
-    print("index symbols:", len(symbols), "targets:", len(missing), "mode:", "all" if ALL_SYMBOLS else "missing", flush=True)
+        if target is not None:
+            pairs = missing_on_date(cur, target)
+            if symbols_file is not None:
+                # --date 与 --symbols-file 同时给出时取交集
+                wanted = set(symbols_file)
+                pairs = [pair for pair in pairs if pair[0] in wanted]
+            missing = [code for code, _name in pairs]
+            names = dict(pairs)
+            print("date:", target.isoformat(), "targets:", len(missing), "mode: date", flush=True)
+        elif symbols_file is not None:
+            cur.execute(
+                "select symbol, name from bp_index_config where is_deleted = 0 and category = %s",
+                ("index",),
+            )
+            for row in cur.fetchall():
+                names[row[0]] = row[1] or ""
+            missing = symbols_file
+            print("symbols-file:", args.symbols_file, "targets:", len(missing), "mode: symbols", flush=True)
+        else:
+            cur.execute(
+                "select symbol from bp_index_config"
+                " where is_deleted = 0 and category = %s and index_code is not null"
+                " order by symbol",
+                ("index",),
+            )
+            symbols = [row[0] for row in cur.fetchall()]
+            cur.execute("select symbol, name from bp_index_config where is_deleted = 0 and category = %s", ("index",))
+            for row in cur.fetchall():
+                names[row[0]] = row[1] or ""
+            cur.execute("select distinct symbol from bp_index_quote_daily where adjust = %s", ("bfq",))
+            have = {row[0] for row in cur.fetchall()}
+            missing = symbols if ALL_SYMBOLS else [symbol for symbol in symbols if symbol not in have]
+            print("index symbols:", len(symbols), "targets:", len(missing), "mode:", "all" if ALL_SYMBOLS else "missing", flush=True)
 
     started = time.time()
     ok = 0
@@ -159,7 +242,7 @@ def main() -> int:
                 time.sleep(2)
                 continue
             if items:
-                rows = to_rows(symbol, items)
+                rows = filter_target(to_rows(symbol, items), target)
                 if rows:
                     break
             time.sleep(0.3)

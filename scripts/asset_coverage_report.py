@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""数据完整性/覆盖率报告：A 股三口径、基金净值、指数行情。
+"""数据完整性/覆盖率报告：A 股 bfq/hfq 两口径、基金净值、指数行情。
 
 用法（服务器）：python scripts/asset_coverage_report.py --json docs/data/coverage-latest.json
 """
@@ -54,7 +54,7 @@ def main() -> int:
         cur.execute("SELECT count(*) FROM bp_stock_master WHERE stock_code ~ '^[0-9]{6}$'")
         universe = cur.fetchone()[0]
         result["stocks"]["universe"] = universe
-        for adjust in ("bfq", "qfq", "hfq"):
+        for adjust in ("bfq", "hfq"):
             cur.execute(
                 "SELECT count(DISTINCT symbol), count(*), min(trade_date), max(trade_date),"
                 " count(DISTINCT symbol) FILTER (WHERE trade_date >= %s)"

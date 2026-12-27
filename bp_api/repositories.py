@@ -25,6 +25,7 @@ from .quant.backtest import BacktestResult, BenchmarkPortfolio, benchmark_path, 
 from .quant.coverage import compute_coverage, valid_prices
 from .quant.metrics import compute_metrics
 from .quant.optimizer import build_quadrant_assets
+from .quant.stress import compute_stress_windows
 from .schemas import CreatePortfolioIn, UpdatePortfolioIn
 from .settings import ApiSettings
 from . import cache, tasking
@@ -122,6 +123,18 @@ def _backtest_metrics(result: BacktestResult, risk_free: float, trading_days: in
     portfolio["buy_hold_metrics"] = compute_metrics(
         result.buy_hold_nav, None, risk_free, trading_days, initial_nav=1.0,
     )
+    daily_weights = getattr(result, "daily_weights", None)
+    daily_returns = getattr(result, "daily_returns", None)
+    daily_costs = getattr(result, "daily_costs", None)
+    if (
+        daily_weights is not None and not daily_weights.empty
+        and daily_returns is not None and not daily_returns.empty
+    ):
+        portfolio["stress_windows"] = compute_stress_windows(
+            daily_weights, daily_returns, result.nav["nav"], daily_costs,
+        )
+    else:
+        portfolio["stress_windows"] = None
     return {
         "portfolio": portfolio,
         "benchmark": compute_metrics(bench, None, risk_free, trading_days, initial_nav=1.0),
@@ -169,7 +182,7 @@ def _compute_method_job(args) -> tuple[str, tuple[BacktestResult, dict], float]:
 
 # 候选基准注册表: legs = [(权重, symbol, source), ...]; 多腿为按日再平衡的组合基准
 # kind: price_return(价格指数,不含派息) / total_return(总收益,含派息/票息再投资) / mixed(混合口径)
-# 个股资产源：默认抓 bfq/qfq/hfq 三口径，回测主口径用 hfq。
+# 个股资产源：默认抓 bfq/hfq 两口径，回测主口径用 hfq。
 STOCK_SOURCES = frozenset({"stock_sina", "stock_tx"})
 
 
@@ -220,6 +233,14 @@ def _r4(x):
     return float(d)
 
 
+def _r6(x):
+    """费率字段按 DB numeric(6 位小数)口径归一，避免 0.00015 被误舍入为 0.0002。"""
+    if x is None:
+        return None
+    d = Decimal(str(float(x))).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+    return float(d)
+
+
 def canonical_params(pdef) -> dict:
     """规范化回测参数快照, 用于对比 last_run_params 判定 stale。"""
     return {
@@ -231,9 +252,9 @@ def canonical_params(pdef) -> dict:
         "max_weight": _r4(pdef.max_weight),
         "rebalance_band": _r4(pdef.rebalance_band),
         "risk_free_rate": _r4(pdef.risk_free_rate),
-        "fee_rate": _r4(pdef.fee_rate),
-        "slippage_rate": _r4(pdef.slippage_rate),
-        "stamp_duty_rate": _r4(pdef.stamp_duty_rate),
+        "fee_rate": _r6(pdef.fee_rate),
+        "slippage_rate": _r6(pdef.slippage_rate),
+        "stamp_duty_rate": _r6(pdef.stamp_duty_rate),
         "assets": sorted([a["symbol"], a["source"], a["quadrant"]] for a in pdef.assets),
     }
 
@@ -507,18 +528,24 @@ def _ensure_etl_clean(conn: psycopg.Connection, symbol: str, source: str) -> Non
 
 
 def load_price_panel(
-    conn: psycopg.Connection, pairs: list[tuple[str, str]]
+    conn: psycopg.Connection,
+    pairs: list[tuple[str, str]],
+    *,
+    allow_clean: bool = True,
 ) -> pd.DataFrame:
     """构建宽表价格面板(列=symbol@source), 截断到"全体成分最近完整日"。
 
     取各成分 last_valid_index 的最小值作为面板末端 → 不存在尾部缺口,
     nav 物理上止于"所有成分都有数据的那一天"。某成分滞后则整组回退到该成分的最近完整日
     (T-N 回退); 不再用脏数据(fillna 0)延伸, 也不因滞后直接 raise。
+
+    ``allow_clean=False`` 时不执行 ETL 资产按需清洗（``_ensure_etl_clean`` 会写
+    bp_quote_clean 并 commit），供只读/审计/干跑路径使用。
     """
     adjusts = _primary_adjusts(conn, pairs)
     series = {}
     for symbol, source in pairs:
-        if source in _ETL_CLEAN_SOURCES:
+        if allow_clean and source in _ETL_CLEAN_SOURCES:
             try:
                 _ensure_etl_clean(conn, symbol, source)
             except Exception:  # noqa: BLE001 - 清洗失败按原有「无数据」错误处理
@@ -711,9 +738,9 @@ def diff_payload(pdef, payload) -> set[str]:
             if payload.risk_free_rate is not None
             else pdef.risk_free_rate
         ),
-        "fee_rate": _r4(payload.fee_rate),
-        "slippage_rate": _r4(payload.slippage_rate),
-        "stamp_duty_rate": _r4(payload.stamp_duty_rate),
+        "fee_rate": _r6(payload.fee_rate),
+        "slippage_rate": _r6(payload.slippage_rate),
+        "stamp_duty_rate": _r6(payload.stamp_duty_rate),
         "assets": sorted([a.symbol, a.source, a.quadrant] for a in payload.assets),
     }
     current = canonical_params(pdef)
@@ -1414,15 +1441,21 @@ def _build_actual_holdings(
         if sym and src:
             pairs.append((k, sym, src))
 
+    adjusts = _primary_adjusts(conn, [(p[1], p[2]) for p in pairs])
+    adjust_list = [adjusts.get((p[1], p[2]), "bfq") for p in pairs]
     with conn.cursor() as cur:
         cur.execute(
             """SELECT symbol, source, ret FROM bp_quote_clean
                WHERE trade_date > %s AND trade_date <= %s
-                 AND (symbol, source) IN (
-                    SELECT * FROM unnest(%s::text[], %s::text[])
+                 AND fill_flag IS DISTINCT FROM 'interp'
+                 AND (symbol, source, adjust) IN (
+                    SELECT * FROM unnest(%s::text[], %s::text[], %s::text[])
                  )
                ORDER BY trade_date""",
-            (from_date, as_of_date, [p[1] for p in pairs], [p[2] for p in pairs]),
+            (
+                from_date, as_of_date,
+                [p[1] for p in pairs], [p[2] for p in pairs], adjust_list,
+            ),
         )
         rows = cur.fetchall()
 
@@ -1658,6 +1691,8 @@ def get_result(
             (pid, sel),
         )
         metrics = {row[0]: row[1] for row in cur.fetchall()}
+        if isinstance(metrics.get("portfolio"), dict):
+            metrics["portfolio"].setdefault("stress_windows", None)
 
         cur.execute(
             "SELECT method, metrics FROM bp_backtest_metric "
@@ -1940,7 +1975,7 @@ def upsert_asset_config(conn: psycopg.Connection, data) -> None:
     # 显式定型, 规避多态推断。
     import json as _json
     extra_patch = _json.dumps({"adjust": data.adjust}) if data.adjust else "{}"
-    # 股票资产抓 bfq+hfq 两口径（qfq 已停用），回测主口径用后复权(hfq)；其余资产沿用单口径。
+    # 股票资产抓 bfq+hfq 两口径，回测主口径用后复权(hfq)；其余资产沿用单口径。
     if data.source in STOCK_SOURCES:
         primary_adjust = data.adjust or "hfq"
         adjust_modes = ["bfq", "hfq"]

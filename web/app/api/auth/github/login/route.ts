@@ -1,24 +1,32 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
+  applyNoStore,
+  attachGitHubOAuthCookies,
   createOAuthStateCookieValue,
-  GITHUB_STATE_COOKIE,
   getGitHubOAuthConfig,
   resolveSiteOrigin,
+  sanitizeReturnTo,
 } from "@/lib/auth-github";
 
 export async function GET(request: NextRequest) {
   const cfg = getGitHubOAuthConfig();
   if (!cfg.configured) {
-    return NextResponse.json(
-      {
-        error: "服务端尚未配置 GitHub OAuth（BP_GITHUB_CLIENT_ID / BP_GITHUB_CLIENT_SECRET）",
-      },
-      { status: 503 },
+    return applyNoStore(
+      NextResponse.json({ error: "GitHub 登录暂未配置" }, { status: 503 }),
     );
   }
 
-  const returnTo = request.nextUrl.searchParams.get("returnTo") || "/mcp";
-  const { state, cookieVal } = await createOAuthStateCookieValue(returnTo);
+  const returnTo = sanitizeReturnTo(request.nextUrl.searchParams.get("returnTo"));
+
+  let stateData: Awaited<ReturnType<typeof createOAuthStateCookieValue>>;
+  try {
+    stateData = await createOAuthStateCookieValue(returnTo);
+  } catch {
+    return applyNoStore(
+      NextResponse.json({ error: "登录服务暂不可用" }, { status: 503 }),
+    );
+  }
+
   const origin = resolveSiteOrigin(request);
   const redirectUri = `${origin}/api/auth/github/callback`;
 
@@ -26,15 +34,15 @@ export async function GET(request: NextRequest) {
   authUrl.searchParams.set("client_id", cfg.clientId);
   authUrl.searchParams.set("redirect_uri", redirectUri);
   authUrl.searchParams.set("scope", "read:user");
-  authUrl.searchParams.set("state", state);
+  authUrl.searchParams.set("state", stateData.state);
+  authUrl.searchParams.set("code_challenge", stateData.codeChallenge);
+  authUrl.searchParams.set("code_challenge_method", "S256");
 
   const response = NextResponse.redirect(authUrl);
-  response.cookies.set(GITHUB_STATE_COOKIE, cookieVal, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
-    path: "/",
-    maxAge: 600,
-  });
-  return response;
+  attachGitHubOAuthCookies(
+    response,
+    stateData.cookieVal,
+    stateData.pkceCookieVal,
+  );
+  return applyNoStore(response);
 }

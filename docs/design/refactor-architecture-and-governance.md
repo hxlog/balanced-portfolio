@@ -93,7 +93,7 @@
    - 清除 `931743`、`931790`、`930914`、`932456`、`980030`、`980017` 中来自 `cn_index_em` 且与 `csindex_perf`/`cni_index` 偏差 $> 30\%$ 的污染行情行；清空并重算受影响的 `bp_fund_risk` 行；
    - 按 `国办发明电〔2026〕10号` 全面校准 2027 年 `bp_trading_calendar`（`2027-02-05` 设 `false`；`04-06, 04-07, 06-10, 06-11, 09-16, 09-17` 设 `true`；标记 `confidence = 'official'`）；
    - 将 `bp_portfolio` 卡死任务（ID `25, 26, 27, 44`）由 `'running'` 重置为 `'error'` 并标注提示，默认 `risk_free_rate` 列变更为 `0.015000`；
-   - 在 `bp_index_master` 中新增 `status` 与规范别名表 `bp_index_alias`，将 `SGASIATECP`、`721638` 等 17 只无源断更指数标记为 `retired`（从活跃健康报警中剥离）；为 `bp_fund_master` 增加 `benchmark TEXT`；恢复 `bp_index_config` 对 A 股 `qfq` 的抓取配置（保持回测与 `bp_quote_clean` 严格 `hfq`）。
+   - 在 `bp_index_master` 中新增 `status` 与规范别名表 `bp_index_alias`，将 `SGASIATECP`、`721638` 等 17 只无源断更指数标记为 `retired`（从活跃健康报警中剥离）；为 `bp_fund_master` 增加 `benchmark TEXT`；`bp_index_config`/回测与 `bp_quote_clean` 严格使用 `bfq`/`hfq`（qfq 已于 2026-12-27 彻底删除）。
 2. **`ddl/84_admin_and_mvi.sql`**：新增 `bp_admin_settings`（预置 `default_risk_free_rate = 0.015`）与日频 `bp_market_valuation_daily`（记录 `mvi`、`valuation_score`、`risk_score`、`factors`、`weights` 及实时滚动 `ic_val_1y`、`ic_risk_1y`、`ic_mvi_1y`、`icir_1y`）。
 3. **`ddl/85_crypto_oi_ic.sql`**：新增 `bp_crypto_oi_daily`（存储 `BINANCE_TOTAL` 全市场名义持仓量与主流币大户多空账户比/持仓比）与 `bp_crypto_factor_ic_daily`（存储 `3D/7D/14D/30D` 前瞻收益因果 IC/ICIR）。**严禁截断 `bp_crypto_top_ratio_history`，全量保留现有 76,979 行历史。**
 4. **`ddl/86_github_mcp.sql`**：新增 `bp_github_user`、`bp_mcp_quota_daily`、`bp_mcp_call_log`，并扩展 `bp_api_token` 支持 `github_id` 与 `daily_quota`。
@@ -108,7 +108,7 @@
 
 | 数据资产域 | 主数据源（Direct HTTP） | 交叉校验 / 兜底备选源 | 关键治理要点 |
 |---|---|---|---|
-| **A 股全部股票** | 新浪（`money.finance.sina.com.cn`）、腾讯（`web.ifzq.gtimg.cn`） | 东方财富（`push2his.eastmoney.com`） | 全量存储 **`bfq`（不复权）、`qfq`（前复权）、`hfq`（后复权）**；回测与清洗表强制仅用 `hfq` |
+| **A 股全部股票** | 新浪（`money.finance.sina.com.cn`）、腾讯（`web.ifzq.gtimg.cn`） | 东方财富（`push2his.eastmoney.com`） | 全量存储 **`bfq`（不复权）、`hfq`（后复权）** 两口径（qfq 已于 2026-12-27 删除）；回测与清洗表强制仅用 `hfq` |
 | **A 股全部指数** | 中证官网（`csindex.com.cn` API/OSS `perf.xls`）、国证（`cnindex.com.cn`） | 东财（修正 `930/931/932/H30 -> 2.{sym}`）、腾讯、新浪、雪球 | 建立 `bp_index_alias` 处理沪深双代码；补全 `000985` ≥5 年估值（谐波 PE/PB/股息率/ROE） |
 | **全部公募基金** | 东财基金（`pingzhongdata/{code}.js`、`api.fund.eastmoney.com/f10/lsjz`、`fundf10`） | 基金/ETF 场内后复权行情兜底 | 补齐 28,000+ 基金 `manager`、`fund_scale`、`benchmark`、净值序列及重算 `bp_fund_risk` |
 | **交易日历与宏观** | 深交所日历 API + `holidays_cn.py`（国务院 `国办发明电〔2026〕10号`） | 中债登/东财 10Y 国债、中金所（CFFEX）官网 ZIP/XML、申万行业接口 | 2027 日历精度 100%；自动识别节假日前后收盘确认 |
@@ -143,7 +143,7 @@
 | 工具族 | 工具名称 | 核心入参（Zod 强校验） | 结构化出参摘要 |
 |---|---|---|---|
 | **A 股研究** | `search_a_shares` | `query`, `industry_l1?`, `include_delisted?`, `limit<=30` | 代码、简称、市场、申万一级行业、ST/退市状态、可用复权口径 |
-| | `get_a_share_quotes` | `symbol`, `adjust` (`bfq`/`qfq`/`hfq`), `start_date`, `end_date`（≤3年） | 标准化 OHLCV、涨跌幅、成交额（参数化查询覆盖索引） |
+| | `get_a_share_quotes` | `symbol`, `adjust` (`bfq`/`hfq`), `start_date`, `end_date`（≤3年） | 标准化 OHLCV、涨跌幅、成交额（参数化查询覆盖索引） |
 | | `get_a_share_risk` | `symbol`, `window` (`60d`/`252d`) | 年化波动率、市场 Beta、最大回撤、数据截止日 |
 | **指数与估值** | `search_indices` | `query`, `category?`, `limit<=30` | 规范代码、别名、市场、编制机构、挂钩基金数 |
 | | `get_index_valuation` | `index_code`, `window` (`1y`/`3y`/`5y`/`10y`/`all`), `days<=500` | 最新及历史 `pe_ttm`、`pb`、`dividend_yield_ttm`、`roe_ttm`、`erp` 及对应分位数 |

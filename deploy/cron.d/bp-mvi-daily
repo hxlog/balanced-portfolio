@@ -1,0 +1,3 @@
+# 日频 MVI v2（mvi_daily_v2）：在估值/指数行情更新后运行；门禁通过自动写入公开视图 bp_mvi_published
+45 23 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-mvi-daily.lock timeout 600 nice -n 12 ionice -c2 -n7 .venv/bin/python -m scripts.compute_mvi_daily --apply >> /var/log/bp-mvi-daily.log 2>&1
+25 9 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-mvi-daily.lock timeout 600 nice -n 12 ionice -c2 -n7 .venv/bin/python -m scripts.compute_mvi_daily --apply >> /var/log/bp-mvi-daily.log 2>&1

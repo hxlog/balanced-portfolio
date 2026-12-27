@@ -1,0 +1,1 @@
+30 9 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && nice -n 12 .venv/bin/python scripts/daily_data_audit.py >> /var/log/bp-data-audit.log 2>&1

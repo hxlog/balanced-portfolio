@@ -2,16 +2,18 @@ import { NextRequest } from "next/server";
 import { sql } from "drizzle-orm";
 import { db } from "@/lib/db";
 import {
+  parseV1Adjust,
+  parseV1Limit,
   v1CsvResponse,
   v1ErrorResponse,
   v1OkResponse,
+  wantsV1Csv,
   withApiV1Auth,
+  sqlTextArray,
 } from "@/lib/bff/v1-handler";
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const ALLOWED_ADJUST = new Set(["bfq", "qfq", "hfq"]);
 const MAX_CODES = 50;
-const MAX_ROWS = 5000;
 
 export async function GET(request: NextRequest) {
   return withApiV1Auth(request, "quotes", async (_gate, headers) => {
@@ -41,17 +43,19 @@ export async function GET(request: NextRequest) {
       };
     }
 
-    const adjust = (sp.get("adjust") ?? "bfq").trim().toLowerCase();
-    if (!ALLOWED_ADJUST.has(adjust)) {
+    const adjustParsed = parseV1Adjust(sp.get("adjust"));
+    if (!adjustParsed.ok) {
       return {
         response: v1ErrorResponse(
           400,
           "invalid_parameter",
-          "adjust 仅支持 bfq / qfq / hfq",
+          adjustParsed.message,
           headers,
+          { field: "adjust", allowed: ["bfq", "hfq"] },
         ),
       };
     }
+    const adjust = adjustParsed.adjust;
 
     const start = sp.get("start")?.trim() || null;
     const end = sp.get("end")?.trim() || null;
@@ -71,59 +75,40 @@ export async function GET(request: NextRequest) {
       };
     }
 
-    const rawLimit = Number(sp.get("limit") ?? MAX_ROWS);
-    if (!Number.isFinite(rawLimit) || rawLimit < 1 || rawLimit > MAX_ROWS) {
+    const limitParsed = parseV1Limit(sp.get("limit"));
+    if (!limitParsed.ok) {
       return {
-        response: v1ErrorResponse(
-          422,
-          "invalid_limit",
-          `limit 必须在 1..${MAX_ROWS} 之间`,
-          headers,
-        ),
+        response: v1ErrorResponse(422, limitParsed.code, limitParsed.message, headers),
       };
     }
-    const limit = Math.trunc(rawLimit);
-    const format = sp.get("format")?.trim().toLowerCase();
-    const wantsCsv =
-      format === "csv" ||
-      (!format && (request.headers.get("accept") || "").toLowerCase().includes("text/csv"));
+    const limit = limitParsed.limit;
+    const formatParsed = wantsV1Csv(request, sp.get("format"));
+    if (!formatParsed.ok) {
+      return {
+        response: v1ErrorResponse(400, "invalid_parameter", formatParsed.message, headers),
+      };
+    }
+    const wantsCsv = formatParsed.csv;
 
-    // For qfq (or stocks in general) query bp_stock_quote_daily if qfq requested, else bp_quote_clean first
-    const tableSql =
-      adjust === "qfq"
-        ? sql`
-          SELECT DISTINCT ON (q.symbol, q.trade_date)
-                 q.symbol AS code, q.source, q.trade_date::text AS date,
-                 q.open::float8 AS open, q.high::float8 AS high,
-                 q.low::float8 AS low, q.close::float8 AS close,
-                 q.pct_change::float8 AS ret
-          FROM bp_stock_quote_daily q
-          WHERE q.symbol = ANY(${codes}::text[])
-            AND q.adjust = 'qfq'
-            AND (${start}::date IS NULL OR q.trade_date >= ${start}::date)
-            AND (${end}::date IS NULL OR q.trade_date <= ${end}::date)
-          ORDER BY q.symbol, q.trade_date, q.source
-          LIMIT ${limit + 1}
-        `
-        : sql`
-          SELECT symbol AS code, source, trade_date::text AS date,
-                 open::float8 AS open, high::float8 AS high,
-                 low::float8 AS low, close::float8 AS close,
-                 ret
-          FROM (
-            SELECT DISTINCT ON (q.symbol, q.trade_date)
-                   q.symbol, q.source, q.trade_date, q.open, q.high, q.low, q.close, q.ret
-            FROM bp_quote_clean q
-            LEFT JOIN bp_data_source d ON d.code = q.source
-            WHERE q.symbol = ANY(${codes}::text[])
-              AND q.adjust = ${adjust}
-              AND (${start}::date IS NULL OR q.trade_date >= ${start}::date)
-              AND (${end}::date IS NULL OR q.trade_date <= ${end}::date)
-            ORDER BY q.symbol, q.trade_date, COALESCE(d.is_backup, FALSE) ASC, q.source
-          ) dedup
-          ORDER BY trade_date, symbol
-          LIMIT ${limit + 1}
-        `;
+    const tableSql = sql`
+      SELECT symbol AS code, source, trade_date::text AS date,
+             open::float8 AS open, high::float8 AS high,
+             low::float8 AS low, close::float8 AS close,
+             ret
+      FROM (
+        SELECT DISTINCT ON (q.symbol, q.trade_date)
+               q.symbol, q.source, q.trade_date, q.open, q.high, q.low, q.close, q.ret
+        FROM bp_quote_clean q
+        LEFT JOIN bp_data_source d ON d.code = q.source
+        WHERE q.symbol = ANY(${sqlTextArray(codes)})
+          AND q.adjust = ${adjust}
+          AND (${start}::date IS NULL OR q.trade_date >= ${start}::date)
+          AND (${end}::date IS NULL OR q.trade_date <= ${end}::date)
+        ORDER BY q.symbol, q.trade_date, COALESCE(d.is_backup, FALSE) ASC, q.source
+      ) dedup
+      ORDER BY trade_date, symbol
+      LIMIT ${limit + 1}
+    `;
 
     const res = await db.execute<{
       code: string;
@@ -135,6 +120,25 @@ export async function GET(request: NextRequest) {
       close: number | null;
       ret: number | null;
     }>(tableSql);
+
+    // 未知代码（或该代码没有所请求复权口径的数据）→ 404 unknown_code，与 docs/API.md §4.1 一致。
+    const knownRes = await db.execute<{ symbol: string }>(sql`
+      SELECT DISTINCT symbol FROM bp_quote_clean
+      WHERE symbol = ANY(${sqlTextArray(codes)}) AND adjust = ${adjust}
+    `);
+    const known = new Set((knownRes.rows ?? []).map((r) => r.symbol));
+    const unknown = codes.filter((code) => !known.has(code));
+    if (unknown.length > 0) {
+      return {
+        response: v1ErrorResponse(
+          404,
+          "unknown_code",
+          `以下代码不存在或没有该复权口径数据: ${unknown.join(", ")}`,
+          headers,
+          { codes: unknown },
+        ),
+      };
+    }
 
     const allRows = res.rows ?? [];
     const truncated = allRows.length > limit;

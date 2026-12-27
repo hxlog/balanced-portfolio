@@ -25,10 +25,26 @@ UNIVERSE_SQL = (
 class AStockRunner:
     spec = REGISTRY["a_stock"]
 
+    # 实时快照口径（qt 批量只给当日），不能按历史日期重放
+    snapshot_adjusts = ("bfq", "hfq")
+
     def universe(self, conn: Any) -> list[str]:
         with conn.cursor() as cur:
             cur.execute(UNIVERSE_SQL)
             return [row[0] for row in cur.fetchall()]
+
+    def expected_count(self, conn: Any, trade_date: Any, adjust: str = "bfq") -> int:
+        """当日可交易子集 = 上一交易日**同口径**实际有行情的 A 股数（停牌/新股/北交所未开跑不拉低覆盖率）。"""
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(DISTINCT symbol) FROM bp_stock_quote_daily"
+                " WHERE adjust=%s AND length(symbol)<>5 AND trade_date ="
+                " (SELECT max(trade_date) FROM bp_stock_quote_daily"
+                "  WHERE adjust=%s AND length(symbol)<>5 AND trade_date < %s)",
+                (adjust, adjust, trade_date),
+            )
+            row = cur.fetchone()
+        return int(row[0]) if row and row[0] else 0
 
     def fetch(
         self,
@@ -37,12 +53,12 @@ class AStockRunner:
         trade_date: Any,
         channels: ChannelManager,
     ) -> list[Bar]:
+        if adjust not in ("bfq", "hfq"):
+            raise ValueError(f"不支持的 adjust: {adjust}")
         qt_channel = channels.get("tencent_qt")
         bfq_rows = adapters.tencent.fetch_qt_batch(qt_channel, codes)
         if adjust == "bfq":
             return bfq_rows
-        if adjust != "hfq":
-            raise ValueError(f"不支持的 adjust: {adjust}")
         today_bfq = [bar for bar in bfq_rows if bar.trade_date == trade_date]
         if not today_bfq:
             return []

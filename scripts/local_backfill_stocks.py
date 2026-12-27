@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""本机全量回填 A 股日线（腾讯行情，bfq/qfq/hfq 三口径）→ 生产库 bp_stock_quote_daily。
+"""本机全量回填 A 股日线（腾讯行情，bfq/hfq 两口径）→ 生产库 bp_stock_quote_daily。
 
 优化：每线程一个持久连接 + 跨股票批量提交（每 20 只 commit），大幅降低 WAN 往返。
 
@@ -82,7 +82,7 @@ def fetch_chunk(session, symbol: str, start: date, end: date, adjust: str):
     except Exception:
         return []
     data = (payload.get("data") or {}).get(symbol) or {}
-    key = {"bfq": "day", "qfq": "qfqday", "hfq": "hfqday"}[adjust]
+    key = {"bfq": "day", "hfq": "hfqday"}[adjust]
     out = []
     for row in data.get(key) or data.get("day") or []:
         if not isinstance(row, list) or len(row) < 6:
@@ -149,7 +149,7 @@ INSERT_SQL = (
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--years", type=int, default=6)
-    parser.add_argument("--adjusts", type=str, default="bfq,qfq,hfq")
+    parser.add_argument("--adjusts", type=str, default="bfq,hfq")
     parser.add_argument("--threads", type=int, default=12)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--source", choices=["tencent", "sina"], default="tencent")

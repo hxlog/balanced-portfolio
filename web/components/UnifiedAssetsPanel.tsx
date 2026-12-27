@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Search } from "lucide-react";
 import { getToken } from "@/lib/api";
 import { Input } from "@/components/ui/input";
@@ -39,18 +39,20 @@ export function UnifiedAssetsPanel({ className }: { className?: string }) {
   const [adjust, setAdjust] = useState("bfq");
   const [rows, setRows] = useState<AssetRow[]>([]);
   const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [limit, setLimit] = useState(60);
+  const [offset, setOffset] = useState(0);
+  const PAGE_SIZE = 30;
 
-  const load = useCallback(async (nextLimit: number) => {
+  const load = useCallback(async (nextOffset: number) => {
     setLoading(true);
     setError(null);
     const params = new URLSearchParams();
     if (q.trim()) params.set("q", q.trim());
     if (type) params.set("type", type);
     params.set("adjust", adjust);
-    params.set("limit", String(nextLimit));
+    params.set("limit", String(PAGE_SIZE));
+    params.set("offset", String(nextOffset));
     try {
       const token = getToken();
       const response = await fetch("/api/assets/unified?" + params.toString(), {
@@ -68,15 +70,18 @@ export function UnifiedAssetsPanel({ className }: { className?: string }) {
   }, [q, type, adjust]);
 
   useEffect(() => {
-    const timer = setTimeout(() => void load(limit), 250);
+    const keyword = q.trim();
+    const searchable = keyword.length >= 2 || Boolean(type);
+    if (!searchable) {
+      setRows([]);
+      setTotal(0);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+    const timer = setTimeout(() => void load(offset), 300);
     return () => clearTimeout(timer);
-  }, [load, limit]);
-
-  const summary = useMemo(() => {
-    const counts = { stock: 0, index: 0, fund: 0, etf: 0 } as Record<string, number>;
-    for (const row of rows) counts[row.type] = (counts[row.type] ?? 0) + 1;
-    return counts;
-  }, [rows]);
+  }, [load, offset, q, type]);
 
   return (
     <div className={className}>
@@ -103,7 +108,6 @@ export function UnifiedAssetsPanel({ className }: { className?: string }) {
             </option>
           ))}
         </select>
-        <span className="text-[11px] text-muted-foreground">回测默认使用<span className="mx-1 font-medium text-foreground">后复权（hfq）</span>：保持历史价格连续，避免分红/拆股造成假信号</span>
       </div>
 
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -112,7 +116,7 @@ export function UnifiedAssetsPanel({ className }: { className?: string }) {
             key={item.value || "all"}
             type="button"
             aria-pressed={type === item.value}
-            onClick={() => { setType(item.value); setLimit(60); }}
+            onClick={() => { setType(item.value); setOffset(0); }}
             className={cn(
               "rounded-full border px-3 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
               type === item.value ? "border-foreground bg-foreground text-background" : "border-border text-muted-foreground hover:bg-muted",
@@ -121,12 +125,18 @@ export function UnifiedAssetsPanel({ className }: { className?: string }) {
             {item.label}
           </button>
         ))}
-        <span className="ml-auto text-[11px] text-muted-foreground">
-          共 {total} 项 · 当前页 股票 {summary.stock} / 指数 {summary.index} / 基金 {summary.fund} / ETF {summary.etf}
-        </span>
+        {total > 0 ? (
+          <span className="ml-auto text-xs text-muted-foreground">共 {total} 项</span>
+        ) : null}
       </div>
 
-      {error ? (
+      {!q.trim() && !type ? (
+        <div className="mt-6 flex flex-col items-center gap-2 rounded-xl border border-dashed border-border px-4 py-10 text-center">
+          <Search className="size-5 text-muted-foreground" />
+          <p className="text-sm font-medium">搜索资产池</p>
+          <p className="text-xs text-muted-foreground">输入至少 2 个字符的代码或名称，或选择资产类别。</p>
+        </div>
+      ) : error ? (
         <p className="mt-4 text-sm text-destructive">{error}</p>
       ) : (
         <div className="mt-3 overflow-x-auto rounded-xl border border-border">
@@ -194,14 +204,26 @@ export function UnifiedAssetsPanel({ className }: { className?: string }) {
         </div>
       )}
 
-      {rows.length < total ? (
-        <div className="mt-3 text-center">
+      {total > PAGE_SIZE ? (
+        <div className="mt-3 flex items-center justify-center gap-3 text-xs">
           <button
             type="button"
-            onClick={() => setLimit((value) => value + 100)}
-            className="rounded-md border border-border px-4 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            disabled={offset === 0}
+            onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}
+            className="rounded-md border border-border px-3 py-1.5 text-muted-foreground disabled:opacity-40"
           >
-            显示更多（{rows.length}/{total}）
+            上一页
+          </button>
+          <span className="tabular-nums text-muted-foreground">
+            {offset + 1}–{Math.min(offset + PAGE_SIZE, total)} / {total}
+          </span>
+          <button
+            type="button"
+            disabled={offset + PAGE_SIZE >= total}
+            onClick={() => setOffset((value) => value + PAGE_SIZE)}
+            className="rounded-md border border-border px-3 py-1.5 text-muted-foreground disabled:opacity-40"
+          >
+            下一页
           </button>
         </div>
       ) : null}

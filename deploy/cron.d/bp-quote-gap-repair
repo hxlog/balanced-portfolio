@@ -1,0 +1,2 @@
+# 旧链行情缺口日终修补（ETF锚定比/CSI官网/恒生科技/HKD实时汇率）→ 清洗+组合T-1更新
+10 21 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-bp-quote-gap-repair.lock timeout 1800 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/repair_quote_gaps.py >> /var/log/bp-quote-gap-repair.log 2>&1

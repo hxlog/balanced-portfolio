@@ -1,0 +1,1 @@
+5 21 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-legacy-backfill.lock nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/backfill_legacy_quotes.py --apply >> /var/log/bp-legacy-backfill.log 2>&1

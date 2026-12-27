@@ -466,6 +466,81 @@ def _series_normalize(w: pd.Series) -> pd.Series:
     return w / s if s > 0 else pd.Series(1.0 / len(w), index=w.index)
 
 
+def _reconcile_quadrant_weights(
+    w: pd.Series,
+    quad_weights: dict[str, float],
+    alloc: dict[str, dict[str, float]],
+) -> dict[str, float]:
+    """把象限法最终（合并、上限约束后）资产权重重新分摊回象限，保证口径一致。
+
+    每项资产按其在所属象限的初始分配比例把最终权重摊回；即使某项初始分配为 0
+    （典型：内层角点解后被上限约束再分配），也只在其实际所属象限内归属，不能串到
+    无关象限。仅当资产不属于任何象限映射时，才按旧象限权重兜底。
+    """
+    keys = list(quad_weights)
+    if not keys:
+        return {}
+    totals = {q: 0.0 for q in keys}
+    old: dict[str, float] = {}
+    for q in keys:
+        try:
+            val = float(quad_weights.get(q, 0.0))
+        except (TypeError, ValueError):
+            val = 0.0
+        old[q] = val if np.isfinite(val) and val > 0.0 else 0.0
+    old_sum = sum(old.values())
+    for asset, weight in w.items():
+        try:
+            weight = float(weight)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(weight) or weight == 0.0:
+            continue
+        parts: dict[str, float] = {}
+        raw_parts = alloc.get(asset) or {}
+        for q, v in raw_parts.items():
+            if q not in totals:
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                fv = 0.0
+            parts[q] = fv if np.isfinite(fv) and fv > 0.0 else 0.0
+        part_sum = sum(parts.values())
+        if part_sum > 1e-18:
+            for q, value in parts.items():
+                totals[q] += weight * value / part_sum
+        elif parts:
+            # 资产属于某些象限但初始贡献为 0：只在所属象限内按旧权重（或均分）归属。
+            member_sum = sum(old[q] for q in parts)
+            if member_sum > 1e-18:
+                for q in parts:
+                    totals[q] += weight * old[q] / member_sum
+            else:
+                share = weight / len(parts)
+                for q in parts:
+                    totals[q] += share
+        elif old_sum > 1e-18:
+            for q in keys:
+                totals[q] += weight * old[q] / old_sum
+        else:
+            share = weight / len(keys)
+            for q in keys:
+                totals[q] += share
+    total = sum(totals.values())
+    if total > 1e-18:
+        totals = {q: value / total for q, value in totals.items()}
+    else:
+        totals = {
+            q: (old[q] / old_sum) if old_sum > 1e-18 else 1.0 / len(keys)
+            for q in keys
+        }
+    if totals:
+        kmax = max(totals, key=totals.get)
+        totals[kmax] += 1.0 - sum(totals.values())
+    return totals
+
+
 def _x0_subarray(x0, cols: list[str]) -> Optional[np.ndarray]:
     """把全宇宙权重(Series 或 dict)切到 cols 顺序的热启动数组; 无则 None。"""
     if x0 is None:
@@ -531,6 +606,7 @@ def optimize(
     idx = {a: i for i, a in enumerate(assets)}
 
     quad_weights: Optional[dict[str, float]] = None
+    quad_alloc: Optional[dict[str, dict[str, float]]] = None
 
     if method == "all_risk_parity":
         w = pd.Series(risk_parity_weights(cov_m, max_weight), index=assets)
@@ -592,9 +668,11 @@ def optimize(
 
         # 2) 合成最终权重 w_i = u_q · v_q,i
         w = pd.Series(0.0, index=assets)
+        quad_alloc = {}
         for q in active_q:
             for a, vi in inner[q].items():
                 w[a] += u[q] * vi
+                quad_alloc.setdefault(a, {})[q] = float(u[q] * vi)
 
     else:
         raise ValueError(f"未知优化方法: {method}")
@@ -602,4 +680,6 @@ def optimize(
     # 清洗 NaN/Inf(退化协方差下个别方法可能产生), 再归一; 不影响正常回测数值。
     w = w.fillna(0.0)
     w = _apply_max_weight(_series_normalize(w.clip(lower=0)), max_weight)
+    if quad_weights is not None and quad_alloc is not None:
+        quad_weights = _reconcile_quadrant_weights(w, quad_weights, quad_alloc)
     return w, quad_weights

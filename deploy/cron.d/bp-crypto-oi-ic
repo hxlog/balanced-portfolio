@@ -1,0 +1,2 @@
+# 加密合约 OI 日频（BTC/ETH + BINANCE_TOTAL）与因子前瞻 IC/ICIR（研究表）日更
+0 10 * * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-crypto-oi-ic.lock timeout 900 nice -n 12 ionice -c2 -n7 .venv/bin/python -m bp_ingest.crypto_oi_ic --apply >> /var/log/bp-crypto-oi-ic.log 2>&1

@@ -14,22 +14,35 @@ export function DashboardToc({ items }: { items: TocItem[] }) {
   const [active, setActive] = useState<string>("");
 
   useEffect(() => {
-    const els = items
-      .map((it) => document.getElementById(it.id))
-      .filter((el): el is HTMLElement => el != null);
-    if (els.length === 0) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setActive(entry.target.id);
+    let intersection: IntersectionObserver | null = null;
+    const attach = (): boolean => {
+      const els = items
+        .map((it) => document.getElementById(it.id))
+        .filter((el): el is HTMLElement => el != null);
+      if (els.length === 0) return false;
+      intersection = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) {
+              setActive(entry.target.id);
+            }
           }
-        }
-      },
-      { rootMargin: "-20% 0px -70% 0px", threshold: 0 },
-    );
-    els.forEach((el) => observer.observe(el));
-    return () => observer.disconnect();
+        },
+        { rootMargin: "-20% 0px -70% 0px", threshold: 0 },
+      );
+      els.forEach((el) => intersection!.observe(el));
+      return true;
+    };
+    if (attach()) return () => intersection?.disconnect();
+    // 目标区块可能异步挂载（骨架屏 → 内容）；元素出现后再绑定，避免永久失去高亮。
+    const mutation = new MutationObserver(() => {
+      if (attach()) mutation.disconnect();
+    });
+    mutation.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      mutation.disconnect();
+      intersection?.disconnect();
+    };
   }, [items]);
 
   const jump = (id: string) => {

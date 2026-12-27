@@ -206,6 +206,53 @@ describe("公开 MVI 按方法版本审核", () => {
     expect(result?.mvi[0].mvi).toBe(0);
     expect(mapMviOverlay({ data: { ...data, overlay: { ...overlay, missing: true, series: [] } } })?.missing).toBe(true);
   });
+
+  it("透传 v2 研究证据字段（IC 表 / 稳定性 / PIT 口径），不伪造缺失字段", () => {
+    const latestV2 = { ...latest, method_version: "mvi_daily_v2" };
+    const v2 = {
+      latest: latestV2,
+      history: [{ ...latestV2, as_of: "2026-12-24" }],
+      validation: {
+        ...validation,
+        method_version: "mvi_daily_v2",
+        val_rank_ic: -0.419,
+        risk_rank_ic: -0.487,
+        risk_mdd_rank_ic: 0.306,
+        mvi_rank_ic: 0.464,
+        val_icir: -0.86,
+        risk_icir: -1.62,
+        mvi_icir: 1.03,
+        mvi_t_stat: 3.725,
+        p_value: 0.0029,
+        blocks: 13,
+        block_sign_consistency: 0.769,
+        pit_basis: "vendor_backfilled_history",
+        pit_complete: false,
+        lookahead_free: true,
+        stability: {
+          early: { mvi_mean_ic: 0.512, blocks: 7 },
+          recent: { mvi_mean_ic: 0.409, blocks: 6 },
+          split_year: 2021,
+        },
+        weights: { mvi_valuation_weight: 0.7, mvi_risk_weight: 0.3 },
+      },
+    };
+    const parsed = mapMviPayload({ data: v2 });
+    expect(parsed?.validation).toMatchObject({
+      val_rank_ic: -0.419,
+      risk_mdd_rank_ic: 0.306,
+      blocks: 13,
+      block_sign_consistency: 0.769,
+      pit_basis: "vendor_backfilled_history",
+      pit_complete: false,
+      lookahead_free: true,
+      stability: { early: { mvi_mean_ic: 0.512, blocks: 7 }, split_year: 2021 },
+      weights: { mvi_valuation_weight: 0.7, mvi_risk_weight: 0.3 },
+    });
+    // 旧证据（无 v2 字段）仍可发布，缺失字段保持 undefined（渲染端显示 —）。
+    const legacy = mapMviPayload({ data });
+    expect(legacy?.validation.val_rank_ic).toBeUndefined();
+  });
 });
 
 describe("deriveProxyCards", () => {

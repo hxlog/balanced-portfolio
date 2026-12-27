@@ -48,11 +48,12 @@ import json
 import logging
 import os
 import random
+import re
 import sys
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
@@ -84,6 +85,61 @@ SOURCE_CHAINS: dict[str, tuple[str, ...]] = {
 
 #: 可以抓的指数市场（bp_index_master.market）。
 SUPPORTED_MARKETS = ("CSI", "SH", "SZ", "HK")
+#: 免费源可覆盖 tracked 指数的 SLO 分母口径（与 scripts/daily_data_audit.py 同）：
+#: 合法中证/沪深代码（6 位数字或 H+5 位数字）且历史上出现过非 _em 源行情。
+FREE_INDEX_MARKETS: tuple[str, ...] = ("CSI", "SH", "SZ", "HK")
+VALID_INDEX_CODE = r"^[0-9]{6}$|^H[0-9]{5}$"
+
+
+def _norm_index_name(value: Any) -> str:
+    return re.sub(r"[\s()（）·\-—_]", "", str(value or "")).upper()
+
+
+#: 指数名称里的通用修饰词（比较前剥离；避免「指数」「全收益」等公共片段造成误判）
+_GENERIC_NAME_WORDS = (
+    "全收益", "净收益", "净价", "价格", "人民币", "美元",
+    "指数", "成份", "成分", "主题", "INDEX", "CNI", "CNY", "RMB", "USD", "HKD",
+)
+
+
+def _name_core(value: Any) -> str:
+    text = re.sub(r"[（(][^）)]*[）)]", "", str(value or ""))  # 去括号内容（如 (CNI)）
+    core = _norm_index_name(text)
+    for word in _GENERIC_NAME_WORDS:
+        core = core.replace(word, "")
+    return core
+
+
+def name_compatible(expected: Any, actual: Any) -> bool:
+    """母表指数名 vs 源返回指数名 的宽松一致性校验（防「代码撞号」）。
+
+    例：980001 在国证是「湾创100(CNI)」，中证 index-perf 对 indexCode=980001 却返回
+    「中华半导体芯片全收益」（中华交易服务同号指数）；不校验会把别的指数写进该
+    symbol 的 raw/clean。比较前剥离括号与通用词（指数/全收益/成份/主题/CNY…），
+    剩余核心名要求：相等或包含关系，或共享 ≥2 个 2 字片段（容忍「科创50」vs
+    「上证科创板50成份指数」、「中证500」vs「中证小盘500指数」这类简称差异）。
+    """
+    a = _name_core(expected)
+    b = _name_core(actual)
+    if not a or not b:
+        return True
+    if a == b or a in b or b in a:
+        return True
+    if len(a) < 2 or len(b) < 2:
+        return False
+    grams_a = {a[i : i + 2] for i in range(len(a) - 1)}
+    grams_b = {b[i : i + 2] for i in range(len(b) - 1)}
+    return len(grams_a & grams_b) >= 2
+#: 单源连续连接级失败阈值：达到后本轮熔断（EM 直连被拒时每次退避 4 次 ~10s，
+#: 不熔断会让一次全量跑数小时，从而错过整晚的官方源发布批次）。
+SOURCE_CIRCUIT_THRESHOLD = 5
+#: 东财 push2his 直连在服务器被拒（ConnectionError/超时 ~50s/次）：一次连接级失败
+#: 即熔断本轮，避免前几只标的白等数分钟。
+EM_SOURCE_CIRCUIT_THRESHOLD = 1
+
+
+def _circuit_threshold(source: str) -> int:
+    return EM_SOURCE_CIRCUIT_THRESHOLD if source.endswith("_em") else SOURCE_CIRCUIT_THRESHOLD
 
 TENCENT_KLINE_URL = "https://ifzq.gtimg.cn/appstock/app/fqkline/get"
 TENCENT_HK_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get"
@@ -122,6 +178,48 @@ class IndexMeta:
     @property
     def market_group(self) -> str:
         return "HK" if self.market == "HK" else "A"
+
+
+def _is_hk_holiday(day: date) -> bool:
+    """港交所公众假期（bp_ingest.holidays_hk 静态宪报清单；缺失时按非假期处理）。"""
+    try:
+        from bp_ingest.holidays_hk import is_hk_holiday  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return False
+    return is_hk_holiday(day)
+
+
+def _is_hk_trading_day(day: date) -> bool:
+    return day.isoweekday() <= 5 and not _is_hk_holiday(day)
+
+
+def _expected_hk_target(target: date, trading_days: Sequence[date]) -> date:
+    """港股期望最新交易日：<= target 的最近港股交易日（工作日且非港交所公众假期）。
+
+    例：2026-12-25 是 A 股交易日但港股圣诞休市 → 港股指数期望日 = 12-24；
+    否则健康表/覆盖率会把所有港股指数在节假日误报为 stale/missing。
+    """
+    day = target
+    for _ in range(30):
+        if _is_hk_trading_day(day):
+            return day
+        day -= timedelta(days=1)
+    return day
+
+
+def _hk_trading_days_between(start: date, end: date) -> list[date]:
+    """(start, end] 的港股交易日（升序）。"""
+    days: list[date] = []
+    cur = start + timedelta(days=1)
+    while cur <= end:
+        if _is_hk_trading_day(cur):
+            days.append(cur)
+        cur += timedelta(days=1)
+    return days
+
+
+def _symbol_target(meta: "IndexMeta", target: date, hk_target: date) -> date:
+    return hk_target if meta.market_group == "HK" else target
 
 
 @dataclass
@@ -243,7 +341,7 @@ def parse_tencent_kline(payload: Mapping[str, Any], code: str) -> list[dict[str,
     node = (payload.get("data") or {}).get(code)
     if not isinstance(node, dict):
         return []
-    arr = node.get("day") or node.get("hfqday") or node.get("qfqday") or []
+    arr = node.get("day") or node.get("hfqday") or []
     bars: list[dict[str, Any]] = []
     for item in arr:
         if not isinstance(item, (list, tuple)) or len(item) < 6:
@@ -298,9 +396,16 @@ def parse_csindex_perf(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
             day = date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
         except ValueError:
             continue
+        if day.isoweekday() >= 6:
+            # 中证 index-perf 对非交易日 startDate 会回一行「以该日起始日期标注、值为最近
+            # 交易日」的伪数据（如 12-19 周六 = 12-21 周一收盘），必须丢弃（历史污染 1,228 行）。
+            continue
         bar = _bar(day, item.get("open"), item.get("high"), item.get("low"),
                    item.get("close"), item.get("tradingVol"), item.get("tradingValue"))
         if bar is not None:
+            name = item.get("indexNameCn") or item.get("indexNameCnAll") or item.get("indexNameEn")
+            if name:
+                bar["index_name"] = str(name).strip()
             bars.append(bar)
     return bars
 
@@ -359,6 +464,7 @@ def parse_csindex_perf_xls(content: bytes) -> list[dict[str, Any]]:
     pct_col = _col("涨跌幅")
     vol_col = _col("成交量")
     amt_col = _col("成交金额")
+    name_col = _col("指数中文简称", "指数中文全称", "指数简称")
 
     def _value(row: Any, column: Optional[str]) -> Any:
         if column is None:
@@ -371,7 +477,7 @@ def parse_csindex_perf_xls(content: bytes) -> list[dict[str, Any]]:
     bars: list[dict[str, Any]] = []
     for _, raw in frame.iterrows():
         day = _date_any(_value(raw, date_col))
-        if day is None:
+        if day is None or day.isoweekday() >= 6:
             continue
         bar = _bar(
             day,
@@ -383,6 +489,9 @@ def parse_csindex_perf_xls(content: bytes) -> list[dict[str, Any]]:
             _value(raw, amt_col),
         )
         if bar is not None:
+            name = _value(raw, name_col)
+            if name is not None and str(name).strip() and str(name).strip().lower() != "nan":
+                bar["index_name"] = str(name).strip()
             bars.append(bar)
     bars.sort(key=lambda item: item["trade_date"])
     return bars
@@ -474,11 +583,51 @@ def em_secid_candidates(symbol: str, market: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # 免费源取数（网络层；失败抛 SourceError，由降级链换源）
 # ---------------------------------------------------------------------------
-def _http_get_json(url: str, params: Mapping[str, Any], *, timeout: float = 20.0) -> Any:
+def _relay_proxy() -> Optional[dict[str, str]]:
+    """东财 push2his 在服务器直连被拒（conn_err），经本机 relay 可通；无 relay 返回 None。"""
+    proxy = (os.getenv("BP_ETL_RELAY_SG") or os.getenv("BP_HTTP_PROXY") or "").strip()
+    if not proxy:
+        return None
+    return {"http": proxy, "https": proxy}
+
+
+_HTTP_5XX_RE = re.compile(r"HTTP(?:Error)?:?\s*(5\d\d)\b|Server Error")
+
+
+def _is_conn_failure(exc: Exception) -> bool:
+    """连接级/整源不可用（拒绝连接、超时、5xx/501）——计入本轮熔断。
+
+    注意 requests 的 HTTPError 文本形如 "HTTPError: 501 Server Error: ..."，与
+    urllib 的 "HTTP Error 501" 不同，因此用正则匹配 5xx / "Server Error"。
+    """
+    text = f"{type(exc).__name__}: {exc}"
+    if any(
+        token in text
+        for token in (
+            "ConnectionError", "Connection refused", "Timeout", "timed out",
+            "RemoteDisconnected", "ConnectionReset",
+        )
+    ):
+        return True
+    return bool(_HTTP_5XX_RE.search(text)) or "HTTP Error 5" in text
+
+
+def _http_get_json(
+    url: str,
+    params: Mapping[str, Any],
+    *,
+    timeout: float = 20.0,
+    proxies: Optional[Mapping[str, str]] = None,
+) -> Any:
     import requests  # noqa: PLC0415 - 延迟导入，单测可完全 mock 网络层
 
     try:
-        response = requests.get(url, params=params, timeout=timeout, headers=HTTP_HEADERS)
+        kwargs: dict[str, Any] = {
+            "params": params, "timeout": timeout, "headers": HTTP_HEADERS,
+        }
+        if proxies:
+            kwargs["proxies"] = dict(proxies)
+        response = requests.get(url, **kwargs)
         response.raise_for_status()
         return response.json()
     except Exception as exc:  # noqa: BLE001 - 统一归为源不可用，交给降级链
@@ -517,7 +666,7 @@ def fetch_tencent_hk(symbol: str, market: str, start: date, end: date) -> list[d
     故做双端点回退，避免 HSI 等指数整日缺失。
     """
     code = hk_tencent_code(symbol)
-    param = f"{code},day,{start.isoformat()},{end.isoformat()},640,qfq"
+    param = f"{code},day,{start.isoformat()},{end.isoformat()},640,"
     try:
         payload = _http_get_json(TENCENT_HK_KLINE_URL, {"param": param})
         bars = parse_tencent_hk_kline(payload, code)
@@ -556,10 +705,11 @@ def fetch_csindex(symbol: str, market: str, start: date, end: date) -> list[dict
 
 
 def fetch_eastmoney(symbol: str, market: str, start: date, end: date) -> list[dict[str, Any]]:
-    """东财 push2his（最后手段；服务器 IP 长期封禁，只在其它免费源全挂时使用）。"""
+    """东财 push2his（最后手段；服务器直连 IP 被拒 → 配置 relay 时经本机 relay 访问）。"""
     secids = em_secid_candidates(symbol, market)
     if not secids:
         raise SourceError("no_em_secid")
+    relay = _relay_proxy()
     last_error: Exception | None = None
     for secid in secids:
         params = {
@@ -572,7 +722,10 @@ def fetch_eastmoney(symbol: str, market: str, start: date, end: date) -> list[di
             "end": end.strftime("%Y%m%d"),
         }
         try:
-            payload = _http_get_json(EM_KLINE_URL, params)
+            if relay:
+                payload = _http_get_json(EM_KLINE_URL, params, proxies=relay)
+            else:
+                payload = _http_get_json(EM_KLINE_URL, params)
         except SourceError as exc:
             last_error = exc
             continue
@@ -677,6 +830,24 @@ def count_covered(conn: Any, symbols: Sequence[str], trade_date: date, adjust: s
             "SELECT count(DISTINCT symbol) FROM bp_index_quote_daily"
             " WHERE trade_date = %s AND adjust = %s AND symbol = ANY(%s)",
             (trade_date, adjust, list(symbols)),
+        )
+        row = cur.fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
+def count_covered_targets(
+    conn: Any, symbols: Sequence[str], adjust: str, targets: Mapping[str, date]
+) -> int:
+    """按逐 symbol 期望日统计已覆盖数（港股节假日期望日回退时使用）。"""
+    if not symbols:
+        return 0
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT count(DISTINCT q.symbol) FROM bp_index_quote_daily q"
+            " JOIN unnest(%s::text[], %s::date[]) AS t(sym, dt)"
+            "   ON q.symbol = t.sym AND q.trade_date = t.dt"
+            " WHERE q.adjust = %s",
+            (list(symbols), [targets.get(sym, date.min) for sym in symbols], adjust),
         )
         row = cur.fetchone()
     return int(row[0]) if row and row[0] is not None else 0
@@ -799,7 +970,17 @@ def run(
             from bp_ingest.db import connect  # noqa: PLC0415
 
             conn = stack.enter_context(connect(app.db))
-        target = target_date or resolve_target_date(conn, wall)
+        if target_date is not None:
+            target = target_date
+        elif markets and set(markets) == {"HK"}:
+            # 纯港股指数运行：目标日按港股交易日历（A 股休市而港股开市的日子如国庆期间
+            # 仍要抓港股指数；12-25 圣诞等港股休市日回退到上一港股交易日）。
+            hk_day = _expected_hk_target(wall.date(), [])
+            if hk_day == wall.date() and wall.timetz().replace(tzinfo=None) < dtime(16, 15):
+                hk_day = _expected_hk_target(hk_day - timedelta(days=1), [])
+            target = hk_day
+        else:
+            target = resolve_target_date(conn, wall)
         if target is None:
             return {"status": "no_trade_date", "target_date": None}
         # P2：显式 --date=today（或任何未确认的当日目标）必须强制收盘确认，
@@ -824,30 +1005,39 @@ def run(
             universe = universe[: max(1, int(limit))]
         registered = load_registered_sources(conn)
         last_dates = load_last_dates(conn, "bfq", reference=target)
+        try:
+            recent_days: Sequence[date] = _load_recent_trading_days(conn, target)
+        except Exception:  # noqa: BLE001 - 纯 mock/无库时退化为只用 target
+            recent_days = [target]
+        hk_target = _expected_hk_target(target, recent_days)
         symbols_all = [meta.symbol for meta in universe]
         already = sum(
             1
             for meta in universe
-            if last_dates.get(meta.symbol) and last_dates[meta.symbol] >= target
+            if last_dates.get(meta.symbol)
+            and last_dates[meta.symbol] >= _symbol_target(meta, target, hk_target)
         )
 
         outcomes: list[SymbolOutcome] = []
         by_source: dict[str, int] = {}
         failure_reasons: dict[str, int] = {}
+        source_fail_streak: dict[str, int] = {}
+        circuit_open: set[str] = set()
         total_rows = 0
         # 显式 --start 视为全量/补史回填：库内已有最新日期也不能跳过（000985 等）。
         backfill = start_date is not None
         for index, meta in enumerate(universe):
+            sym_target = _symbol_target(meta, target, hk_target)
             last = last_dates.get(meta.symbol)
-            if last is not None and last >= target and not backfill:
+            if last is not None and last >= sym_target and not backfill:
                 outcomes.append(
                     SymbolOutcome(meta.symbol, meta.market, "skipped", latest_date=last)
                 )
                 continue
             start = start_date or (
-                (last + timedelta(days=1)) if last else (target - timedelta(days=lookback_days))
+                (last + timedelta(days=1)) if last else (sym_target - timedelta(days=lookback_days))
             )
-            if start > target:
+            if start > sym_target:
                 outcomes.append(
                     SymbolOutcome(meta.symbol, meta.market, "skipped", latest_date=last)
                 )
@@ -861,18 +1051,46 @@ def run(
                     outcome.attempts.append({"source": source, "status": "no_fetcher"})
                     failure_reasons["no_fetcher"] = failure_reasons.get("no_fetcher", 0) + 1
                     continue
+                if source in circuit_open:
+                    outcome.attempts.append({"source": source, "status": "circuit_open"})
+                    continue
                 try:
-                    bars = fetcher(meta.symbol, meta.market, start, target)
+                    bars = fetcher(meta.symbol, meta.market, start, sym_target)
                 except Exception as exc:  # noqa: BLE001 - 单源失败换下一个
                     reason = type(exc).__name__
                     outcome.attempts.append(
                         {"source": source, "status": "error", "reason": str(exc)[:120]}
                     )
                     failure_reasons[reason] = failure_reasons.get(reason, 0) + 1
+                    if _is_conn_failure(exc):
+                        source_fail_streak[source] = source_fail_streak.get(source, 0) + 1
+                        if source_fail_streak[source] >= _circuit_threshold(source):
+                            circuit_open.add(source)
+                            logger.warning(
+                                "源 %s 连续 %d 次连接级失败，本轮熔断（后续标的跳过该源）",
+                                source, source_fail_streak[source],
+                            )
+                    else:
+                        source_fail_streak[source] = 0
                     continue
+                source_fail_streak[source] = 0
+                if source.startswith("csindex") and meta.name and bars:
+                    returned = next(
+                        (str(bar.get("index_name") or "") for bar in bars if bar.get("index_name")),
+                        "",
+                    )
+                    if returned and not name_compatible(meta.name, returned):
+                        # 中证官网按纯数字 indexCode 查询：遇到与国证/中华交易服务撞号的代码
+                        # 会返回另一只指数（980001 湾创100 -> 中华半导体芯片全收益），丢弃换源。
+                        outcome.attempts.append({
+                            "source": source, "status": "name_mismatch",
+                            "returned_name": returned[:40],
+                        })
+                        failure_reasons["name_mismatch"] = failure_reasons.get("name_mismatch", 0) + 1
+                        continue
                 rows = _to_quote_rows(
                     meta, bars, source=source, adjust="bfq",
-                    start=start, target=target, prev_close=prev,
+                    start=start, target=sym_target, prev_close=prev,
                 )
                 if not rows:
                     outcome.attempts.append({"source": source, "status": "empty"})
@@ -894,7 +1112,7 @@ def run(
                         failure_reasons["write_error"] = failure_reasons.get("write_error", 0) + 1
                         outcome.source = None
                         continue
-                outcome.status = "covered" if latest >= target else "partial"
+                outcome.status = "covered" if latest >= sym_target else "partial"
                 if outcome.status == "covered":
                     break
             outcomes.append(outcome)
@@ -911,8 +1129,13 @@ def run(
         skipped = sum(1 for item in outcomes if item.status == "skipped")
         if dry_run:
             db_covered = (covered + already) if universe else 0
-        else:
+        elif hk_target == target:
             db_covered = count_covered(conn, symbols_all, target, "bfq")
+        else:
+            per_symbol_targets = {
+                meta.symbol: _symbol_target(meta, target, hk_target) for meta in universe
+            }
+            db_covered = count_covered_targets(conn, symbols_all, "bfq", per_symbol_targets)
         covered_ratio = (db_covered / len(universe)) if universe else 0.0
 
         payload = {
@@ -929,6 +1152,7 @@ def run(
             "rows_written": total_rows,
             "by_source": by_source,
             "failure_reasons": failure_reasons,
+            "circuit_open": sorted(circuit_open),
             "missing": missing[:200],
             "missing_total": len(missing),
             "generated_at": wall.isoformat(),
@@ -939,6 +1163,9 @@ def run(
         full_universe_run = not symbols and not limit
         if not dry_run and universe:
             if full_universe_run and record_freshness:
+                slo = _index_slo_coverage(conn, target)
+                if slo:
+                    payload["slo"] = slo
                 _record_freshness(target, payload)
             if postprocess:
                 payload["postprocess"] = _postprocess(
@@ -947,12 +1174,62 @@ def run(
         return payload
 
 
+def _index_slo_coverage(conn: Any, expected: date) -> Optional[dict[str, Any]]:
+    """index_quotes 覆盖率 SLO（与 daily_data_audit 同口径）：T+1 对免费源可覆盖 tracked 指数。
+
+    免费源无法对全部 tracked 指数做到 99% 同日覆盖（仅东财有数据的指数被服务器 IP 限制），
+    因此 freshness 写入的 ratio 采用同一 SLO 口径（expected 或上一 CN 交易日的非 _em 覆盖 /
+    历史上出现过非 _em 行情的合法代码 tracked 指数），避免常态性误报 lagging。
+    """
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM ("
+                " SELECT DISTINCT q.symbol FROM bp_index_quote_daily q"
+                " JOIN bp_index_master m ON m.index_code = q.symbol AND m.is_tracked = TRUE"
+                " WHERE q.adjust = 'bfq' AND m.market = ANY(%s) AND m.index_code ~ %s"
+                "   AND q.source NOT LIKE '%%_em'"
+                ") s",
+                (list(FREE_INDEX_MARKETS), VALID_INDEX_CODE),
+            )
+            total_row = cur.fetchone()
+            total = int(total_row[0] or 0) if total_row else 0
+            if total <= 0:
+                return None
+            cur.execute(
+                "SELECT max(cal_date) FROM bp_trading_calendar"
+                " WHERE market = 'CN' AND is_trading AND cal_date < %s",
+                (expected,),
+            )
+            prev_row = cur.fetchone()
+            prev_expected = prev_row[0] if prev_row and prev_row[0] is not None else expected
+            cur.execute(
+                "SELECT count(DISTINCT q.symbol) FROM bp_index_quote_daily q"
+                " JOIN bp_index_master m ON m.index_code = q.symbol AND m.is_tracked = TRUE"
+                " WHERE q.adjust = 'bfq' AND q.trade_date >= %s AND m.market = ANY(%s)"
+                "   AND m.index_code ~ %s AND q.source NOT LIKE '%%_em'",
+                (prev_expected, list(FREE_INDEX_MARKETS), VALID_INDEX_CODE),
+            )
+            cov_row = cur.fetchone()
+            covered = int(cov_row[0] or 0) if cov_row else 0
+        return {
+            "covered": covered,
+            "total": total,
+            "ratio": round(covered / total, 4),
+            "prev_expected": prev_expected.isoformat() if hasattr(prev_expected, "isoformat") else str(prev_expected),
+        }
+    except Exception:  # noqa: BLE001 - 计算失败退回原口径
+        logger.warning("index_quotes SLO 覆盖率查询失败（退回原覆盖率口径）", exc_info=True)
+        return None
+
+
 def _record_freshness(target: date, payload: Mapping[str, Any]) -> None:
     """收尾写入全局新鲜度（index_quotes 类）；失败不影响采集结果。"""
     try:
         from bp_api.freshness import record_freshness_standalone  # noqa: PLC0415
 
-        ratio = float(payload.get("coverage") or 0.0)
+        slo = payload.get("slo") or {}
+        ratio = float(slo.get("ratio") if slo.get("ratio") is not None else (payload.get("coverage") or 0.0))
         status = "ok" if ratio >= 0.99 else ("lagging" if ratio >= 0.5 else "stale")
         record_freshness_standalone(
             "index_quotes",
@@ -960,12 +1237,14 @@ def _record_freshness(target: date, payload: Mapping[str, Any]) -> None:
             status=status,
             source="scripts/index_quotes_free.py",
             meta={
-                "total": payload.get("universe"),
-                "covered": payload.get("db_covered"),
+                "total": slo.get("total", payload.get("universe")),
+                "covered": slo.get("covered", payload.get("db_covered")),
                 "ratio": ratio,
                 "universe": payload.get("universe"),
-                "coverage": ratio,
+                "db_covered": payload.get("db_covered"),
+                "same_day_coverage": payload.get("coverage"),
                 "by_source": payload.get("by_source"),
+                "slo": slo or None,
             },
         )
     except Exception:  # noqa: BLE001
@@ -994,20 +1273,25 @@ def _quote_health_rows(
 ) -> list[dict[str, Any]]:
     """构造 bp_index_quote_health 行（与 scripts/quote_coverage_watch.py 同口径）。"""
     rows: list[dict[str, Any]] = []
+    hk_target = _expected_hk_target(target, trading_days)
     for meta in universe:
+        sym_target = _symbol_target(meta, target, hk_target)
         last = latest.get(meta.symbol)
         if last is None:
             status, lag = "missing", 0
-        elif last >= target:
+        elif last >= sym_target:
             status, lag = "ok", 0
         else:
-            lag = len([day for day in trading_days if last < day <= target])
+            if meta.market_group == "HK":
+                lag = len(_hk_trading_days_between(last, sym_target))
+            else:
+                lag = len([day for day in trading_days if last < day <= sym_target])
             status = "stale" if lag <= 5 else "dead"
         rows.append(
             {
                 "symbol": meta.symbol,
                 "last_trade_date": last,
-                "expected_trade_date": target,
+                "expected_trade_date": sym_target,
                 "lag_trading_days": lag,
                 "has_quote": last is not None,
                 "status": status,

@@ -1,0 +1,2 @@
+BP_BINANCE_HTTP_PROXY=http://127.0.0.1:10809
+*/15 * * * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-crypto-futures.lock timeout 240 nice -n 12 ionice -c2 -n7 .venv/bin/python -m bp_ingest.crypto_futures >> /var/log/bp-crypto-futures.log 2>&1

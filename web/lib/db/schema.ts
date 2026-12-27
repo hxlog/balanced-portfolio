@@ -8,6 +8,7 @@ import {
   jsonb,
   numeric,
   pgTable,
+  pgView,
   primaryKey,
   smallint,
   text,
@@ -341,7 +342,7 @@ export const bpStockMaster = pgTable("bp_stock_master", {
   isDelisted: boolean("is_delisted").notNull().default(false),
   listedAt: date("listed_at"),
   delistedAt: date("delisted_at"),
-  adjustModes: text("adjust_modes").array().notNull().default(["bfq", "qfq", "hfq"]),
+  adjustModes: text("adjust_modes").array().notNull().default(["bfq", "hfq"]),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -1107,6 +1108,10 @@ export const bpCryptoOiDaily = pgTable(
     fundingRateAvg: doublePrecision("funding_rate_avg"),
     closePrice: doublePrecision("close_price"),
     source: text("source"),
+    contractsCovered: integer("contracts_covered"),
+    contractsTotal: integer("contracts_total"),
+    coverageRatio: doublePrecision("coverage_ratio"),
+    methodVersion: text("method_version"),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [primaryKey({ columns: [table.tradeDate, table.asset, table.exchange] })],
@@ -1126,6 +1131,8 @@ export const bpCryptoFactorIcDaily = pgTable(
     pValue: doublePrecision("p_value"),
     sampleN: integer("sample_n"),
     windowDays: integer("window_days"),
+    labelMaturedAt: date("label_matured_at"),
+    isPublished: boolean("is_published").notNull().default(false),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -1134,6 +1141,27 @@ export const bpCryptoFactorIcDaily = pgTable(
     }),
   ],
 );
+
+/**
+ * 公开加密因子检验视图（ddl/88_governance_publication.sql）：
+ * 只暴露 is_published = TRUE 且 label_matured_at <= CURRENT_DATE 的行。
+ * 公开 BFF / 首页 / 看板读取 IC 必须走此视图，不得直接读研究表 bp_crypto_factor_ic_daily。
+ */
+export const bpCryptoIcPublished = pgView("bp_crypto_ic_published", {
+  asOf: date("as_of").notNull(),
+  asset: text("asset").notNull(),
+  factorName: text("factor_name").notNull(),
+  horizonDays: integer("horizon_days").notNull(),
+  rankIc: doublePrecision("rank_ic"),
+  pearsonIc: doublePrecision("pearson_ic"),
+  icir: doublePrecision("icir"),
+  tStat: doublePrecision("t_stat"),
+  pValue: doublePrecision("p_value"),
+  sampleN: integer("sample_n"),
+  windowDays: integer("window_days"),
+  labelMaturedAt: date("label_matured_at"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }),
+}).existing();
 
 export const bpCryptoCorrDaily = pgTable(
   "bp_crypto_corr_daily",
@@ -1329,6 +1357,19 @@ export const bpEtlDatasetState = pgTable(
   },
   (table) => [primaryKey({ columns: [table.dataset, table.adjust] })],
 );
+
+export const bpDatasetLineage = pgTable("bp_dataset_lineage", {
+  lineageId: bigint("lineage_id", { mode: "number" }).generatedAlwaysAsIdentity().primaryKey(),
+  dataset: text("dataset").notNull(),
+  sourceSchema: text("source_schema").notNull(),
+  sourceTable: text("source_table").notNull(),
+  targetSchema: text("target_schema"),
+  targetTable: text("target_table"),
+  relationKind: text("relation_kind").notNull(),
+  methodVersion: text("method_version").notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
 
 export const bpEtlBacklog = pgTable(
   "bp_etl_backlog",

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""P3 收尾：清理与指数代码冲突的股票配置，改用不冲突的股票验证三复权。"""
+"""P3 收尾：清理与指数代码冲突的股票配置，改用不冲突的股票验证两复权。"""
 import sys
 sys.path.insert(0, "/opt/balanced-portfolio")
 sys.stdout.reconfigure(encoding="utf-8")
@@ -30,7 +30,7 @@ with connect(app.db) as conn, conn.cursor() as cur:
                 adjust_modes = excluded.adjust_modes, adjust = excluded.adjust,
                 is_selectable = true, is_deleted = 0
             """,
-            (symbol, "stock_sina", name, "stock", ["bfq", "qfq", "hfq"], "hfq", "CNY"),
+            (symbol, "stock_sina", name, "stock", ["bfq", "hfq"], "hfq", "CNY"),
         )
     conn.commit()
 print("removed:", REMOVE, "added:", list(ADD), flush=True)

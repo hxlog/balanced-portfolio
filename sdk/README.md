@@ -93,7 +93,7 @@ Token 需要对应端点的 scope：`daily` 需要 `quotes`；`valuation` / `det
 
 - `codes`：`"000300,600036"` 或 `["000300", "600036"]`，最多 50 个。
 - `start` / `end`：`"YYYY-MM-DD"`、`datetime.date` 或 `datetime.datetime`；闭区间。
-- `adjust`：`bfq` / `qfq` / `hfq`，SDK 默认 `hfq`（服务端默认 `bfq`）。
+- `adjust`：`bfq` / `hfq`，SDK 默认 `hfq`（服务端默认 `bfq`）。
 - `fields`：`pe_ttm`、`pb`、`dividend_yield_ttm`、`erp`。
 - `metrics`：`pe_ttm`、`pe_static`、`pb`、`dividend_yield_ttm`、`dividend_yield_lyr`、`erp`。
 - `windows`：`5y`、`10y`、`all`。

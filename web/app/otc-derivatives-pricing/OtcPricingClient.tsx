@@ -129,6 +129,12 @@ function statusBadgeClass(status: string | null): string {
   }
 }
 
+const OTC_EVENT_LABELS: Record<string, string> = {
+  knock_out: "敲出（终止）",
+  knock_in: "敲入",
+  expired: "到期",
+};
+
 const DEFAULTS: Form = {
   product_type: "snowball",
   direction: "buy",
@@ -145,6 +151,8 @@ const DEFAULTS: Form = {
   vol: "35",
   notional: "10,000,000",
   day_count: "ACT365",
+  coupon_day_count: "ACT365",
+  discount_day_count: "BUS252",
   n_paths: "500,000",
   // snowball / phoenix (% of initial)
   ko_barrier: "103",
@@ -164,6 +172,8 @@ const DEFAULTS: Form = {
   call_parti: "0.7",
   reset_call_parti: "1",
   rebate: "0",
+  rebate_mode: "fixed",
+  rebate_rate: "5",
   parti: "1",
   updown: "up",
   inout: "out",
@@ -182,6 +192,7 @@ export function OtcPricingClient() {
 
   const [underlyings, setUnderlyings] = useState<OtcUnderlying[]>([]);
   const [obsDates, setObsDates] = useState<OtcObservationDate[]>([]);
+  const [obsBus252, setObsBus252] = useState<{ start_date: string; effective_start_date?: string; maturity_date: string; effective_maturity_date?: string; trading_days_total: number; day_basis: number } | null>(null);
   const [result, setResult] = useState<OtcPriceResult | null>(null);
   const [pricing, setPricing] = useState(false);
   const [progress, setProgress] = useState<{ cur: number; total: number; msg: string } | null>(null);
@@ -226,9 +237,13 @@ export function OtcPricingClient() {
     return () => { cancelled = true; };
   }, [f.underlying_symbol, f.underlying_source, set]);
 
-  // 敲出观察日预览(雪球/凤凰)
+  // 敲出观察日预览(雪球/凤凰) + BUS252 交易日计数（观察日距起始日的交易日数 / 起止总交易日）
   useEffect(() => {
-    if (product !== "snowball" && product !== "phoenix") { setObsDates([]); return; }
+    if (product !== "snowball" && product !== "phoenix") {
+      setObsDates([]);
+      setObsBus252(null);
+      return;
+    }
     const start = f.start_date as string;
     const maturity = f.maturity_date as string;
     if (!start || !maturity) return;
@@ -237,8 +252,16 @@ export function OtcPricingClient() {
       start_date: start, maturity_date: maturity,
       freq_months: n(f.ko_freq_months), lock_term_months: n(f.lock_term_months),
     })
-      .then((r) => !cancelled && setObsDates(r.dates))
-      .catch(() => !cancelled && setObsDates([]));
+      .then((r) => {
+        if (cancelled) return;
+        setObsDates(r.dates);
+        setObsBus252(r.bus252 ?? null);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setObsDates([]);
+        setObsBus252(null);
+      });
     return () => { cancelled = true; };
   }, [product, f.start_date, f.maturity_date, f.ko_freq_months, f.lock_term_months]);
 
@@ -275,7 +298,10 @@ export function OtcPricingClient() {
       q: n(f.q) / 100,
       vol: n(f.vol) / 100,
       notional: parseThousand(f.notional),
-      day_count: f.day_count as string,
+      // 双时钟：票息应计 / 折现与期限分开；day_count 保留为票息时钟的兼容别名
+      day_count: (f.coupon_day_count as string) || "ACT365",
+      coupon_day_count: (f.coupon_day_count as string) || "ACT365",
+      discount_day_count: (f.discount_day_count as string) || "BUS252",
       t_step_per_year: 252,
       n_paths: parseThousand(f.n_paths),
       seed: 42,
@@ -311,6 +337,8 @@ export function OtcPricingClient() {
       ...common,
       strike_pct: n(f.strike), barrier_pct: n(f.barrier_lvl),
       rebate: (n(f.s0) * n(f.rebate)) / 100, parti: n(f.parti),
+      rebate_mode: (f.rebate_mode as string) === "annualized" ? "annualized" : "fixed",
+      rebate_rate: n(f.rebate_rate) / 100,
       updown: f.updown as string, inout: f.inout as string, callput: f.callput as string,
       discrete_obs: f.discrete_obs as boolean,
     };
@@ -471,6 +499,8 @@ export function OtcPricingClient() {
       vol: String(((t.vol ?? 0.3) * 100)),
       notional: String(t.notional ?? prev.notional),
       day_count: t.day_count ?? "ACT365",
+      coupon_day_count: t.coupon_day_count ?? t.day_count ?? "ACT365",
+      discount_day_count: t.discount_day_count ?? "BUS252",
       n_paths: String(t.n_paths ?? 100000),
       ko_barrier: String(t.ko_barrier_pct ?? prev.ko_barrier),
       ki_barrier: String(t.ki_barrier_pct ?? prev.ki_barrier),
@@ -488,6 +518,8 @@ export function OtcPricingClient() {
       call_parti: String(t.call_parti ?? 0.7),
       reset_call_parti: String(t.reset_call_parti ?? 1),
       parti: String(t.parti ?? 1),
+      rebate_mode: t.rebate_mode ?? "fixed",
+      rebate_rate: String(t.rebate_rate != null ? t.rebate_rate * 100 : 5),
       updown: t.updown ?? "up",
       inout: t.inout ?? "out",
       callput: t.callput ?? "call",
@@ -943,9 +975,17 @@ export function OtcPricingClient() {
             <Field label="无风险利率" hint="年化 %"><NumInput value={f.r} onChange={(v) => set("r", v)} step="0.1" suffix="%" /></Field>
             <Field label="分红率 / 贴水" hint="年化 %"><NumInput value={f.q} onChange={(v) => set("q", v)} step="0.1" suffix="%" /></Field>
             <Field label="成交波动率" hint="默认近90交易日历史波动率, 可调"><NumInput value={f.vol} onChange={(v) => set("vol", v)} step="0.5" suffix="%" /></Field>
-            <Field label="计息规则" hint={OTC_DAYCOUNTS.find((d) => d.value === f.day_count)?.hint}>
+            <Field label="票息应计时钟" hint={OTC_DAYCOUNTS.find((d) => d.value === f.coupon_day_count)?.hint ?? "金标默认 ACT365"}>
+              <Select value={f.coupon_day_count as string} onValueChange={(v) => set("coupon_day_count", v)}>
+                <SelectTrigger className={cn("h-9 flex-1", INPUT_BG)}><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {OTC_DAYCOUNTS.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field label="折现 / 期限时钟" hint={OTC_DAYCOUNTS.find((d) => d.value === f.discount_day_count)?.hint ?? "金标默认 BUS252"}>
               <div className="flex items-center gap-1">
-                <Select value={f.day_count as string} onValueChange={(v) => set("day_count", v)}>
+                <Select value={f.discount_day_count as string} onValueChange={(v) => set("discount_day_count", v)}>
                   <SelectTrigger className={cn("h-9 flex-1", INPUT_BG)}><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {OTC_DAYCOUNTS.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
@@ -1016,7 +1056,13 @@ export function OtcPricingClient() {
                   options={[{ value: "call", label: "看涨 Call" }, { value: "put", label: "看跌 Put" }]} />
                 <Field label="行权价" hint="% of 初始"><NumInput value={f.strike} onChange={(v) => set("strike", v)} step="1" suffix="%" /></Field>
                 <Field label="障碍价" hint="% of 初始"><NumInput value={f.barrier_lvl} onChange={(v) => set("barrier_lvl", v)} step="1" suffix="%" /></Field>
-                <Field label="rebate" hint="% of 初始, 触碰补偿"><NumInput value={f.rebate} onChange={(v) => set("rebate", v)} step="1" suffix="%" /></Field>
+                <FieldSelect label="返还方式" value={f.rebate_mode as string} onChange={(v) => set("rebate_mode", v)}
+                  options={[{ value: "fixed", label: "固定金额" }, { value: "annualized", label: "年化累计" }]} />
+                {(f.rebate_mode as string) === "annualized" ? (
+                  <Field label="年化补偿率" hint="年化 %，按票息时钟累计至敲出/到期"><NumInput value={f.rebate_rate} onChange={(v) => set("rebate_rate", v)} step="0.5" suffix="%" /></Field>
+                ) : (
+                  <Field label="rebate" hint="% of 初始, 触碰补偿（固定金额）"><NumInput value={f.rebate} onChange={(v) => set("rebate", v)} step="1" suffix="%" /></Field>
+                )}
                 <Field label="参与率"><NumInput value={f.parti} onChange={(v) => set("parti", v)} step="0.05" /></Field>
                 <FieldSwitch label="每日离散观察" checked={f.discrete_obs as boolean} onChange={(v) => set("discrete_obs", v)} />
               </>
@@ -1030,7 +1076,9 @@ export function OtcPricingClient() {
           {showSnowballish && obsDates.length > 0 && (
             <div className="border-t border-border/50 pt-3">
               <div className="text-xs text-muted-foreground mb-1.5">
-                敲出观察日 (共 {obsDates.length} 个, 非交易日已按下一交易日递延):
+                敲出观察日 (共 {obsDates.length} 个, 非交易日已按下一交易日递延)
+                {obsBus252 ? ` · BUS252 有效起止 ${obsBus252.effective_start_date ?? obsBus252.start_date} → ${obsBus252.effective_maturity_date ?? obsBus252.maturity_date} 共 ${obsBus252.trading_days_total} 个交易日（分母 ${obsBus252.day_basis}）` : ""}
+                ；支付日 = 观察日次一交易日（T+1，遇休市顺延）:
               </div>
               <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
                 {obsDates.map((d) => (
@@ -1038,8 +1086,8 @@ export function OtcPricingClient() {
                     className={`text-[11px] font-mono px-1.5 py-0.5 rounded border ${
                       d.rolled ? "border-warning/40 bg-warning/10 text-warning" : "border-border text-muted-foreground"
                     }`}
-                    title={d.rolled ? `原 ${d.requested} 递延` : undefined}>
-                    {d.effective}{d.rolled ? " ↦" : ""}
+                    title={(d.rolled ? `原 ${d.requested} 递延` : "") + (d.trading_days != null ? ` · BUS252 第 ${d.trading_days} 个交易日` : "")}>
+                    {d.effective}{d.trading_days != null ? ` ·T${d.trading_days}` : ""}{d.rolled ? " ↦" : ""}
                   </span>
                 ))}
               </div>
@@ -1119,6 +1167,76 @@ export function OtcPricingClient() {
                 ))}
               </div>
             )}
+            {(result.chart.events?.length ?? 0) > 0 || (result.chart.ko_observation_payments?.length ?? 0) > 0 ? (
+              <div className="mt-5 grid gap-4 lg:grid-cols-2">
+                <div className="min-w-0">
+                  <h3 className="mb-2 text-sm font-medium">触发事件（观察日 / 支付日）</h3>
+                  {(result.chart.events ?? []).length === 0 ? (
+                    <p className="text-xs text-muted-foreground">存续期间未触发敲入 / 敲出 / 到期事件。</p>
+                  ) : (
+                    <div className="overflow-x-auto rounded-lg border border-border">
+                      <table className="w-full text-xs">
+                        <thead className="border-b border-border bg-muted/40 text-muted-foreground">
+                          <tr>
+                            <th className="px-3 py-1.5 text-left font-medium">事件</th>
+                            <th className="px-3 py-1.5 text-left font-medium">观察日</th>
+                            <th className="px-3 py-1.5 text-left font-medium">支付日 (T+1)</th>
+                            <th className="px-3 py-1.5 text-right font-medium">水平</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border">
+                          {(result.chart.events ?? []).map((e, i) => (
+                            <tr key={e.type + e.date + i}>
+                              <td className="px-3 py-1.5">{OTC_EVENT_LABELS[e.type] ?? e.type}</td>
+                              <td className="px-3 py-1.5 font-mono tabular-nums">{e.date}</td>
+                              <td className="px-3 py-1.5 font-mono tabular-nums">{e.payment_date ?? "—"}</td>
+                              <td className="px-3 py-1.5 text-right font-mono tabular-nums">{e.level == null ? "—" : fmtLvl(e.level)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <h3 className="mb-2 text-sm font-medium">敲出观察日与支付日（计划）</h3>
+                  {(result.chart.ko_observation_payments ?? []).length === 0 ? (
+                    <p className="text-xs text-muted-foreground">该产品无敲出观察日计划。</p>
+                  ) : (
+                    <div className="max-h-44 overflow-auto rounded-lg border border-border">
+                      <table className="w-full text-xs">
+                        <thead className="sticky top-0 border-b border-border bg-muted text-muted-foreground">
+                          <tr>
+                            <th className="px-3 py-1.5 text-left font-medium">观察日</th>
+                            <th className="px-3 py-1.5 text-left font-medium">支付日 (T+1)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border">
+                          {(result.chart.ko_observation_payments ?? []).map((p) => (
+                            <tr key={p.observation_date}>
+                              <td className="px-3 py-1.5 font-mono tabular-nums">{p.observation_date}</td>
+                              <td className="px-3 py-1.5 font-mono tabular-nums">{p.payment_date ?? "—"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+            <div className="mt-4 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+              <span className="font-medium text-foreground">口径：</span>
+              票息时钟 {String(result.meta.coupon_day_count ?? "ACT365")} · 折现时钟 {String(result.meta.discount_day_count ?? "BUS252")}
+              {result.meta.rebate_mode ? ` · 返还方式 ${String(result.meta.rebate_mode) === "annualized" ? "年化累计" : "固定金额"}` : ""}
+              {result.meta.calendar_confidence ? ` · 日历置信度 ${String(result.meta.calendar_confidence)}` : ""}
+              {result.meta.engine_note ? ` · ${String(result.meta.engine_note)}` : ""}
+              {result.meta.valuation_close_known === false ? " · 估值日收盘未确认（历史截止到前一交易日）" : ""}
+              {result.meta.historical_rebound === true ? " · 历史上曾敲入后反弹" : ""}
+              {Array.isArray(result.meta.history_warnings) && (result.meta.history_warnings as unknown[]).length > 0
+                ? ` · 提示：${(result.meta.history_warnings as string[]).join("；")}`
+                : ""}
+            </div>
           </CardContent>
         </Card>
       )}

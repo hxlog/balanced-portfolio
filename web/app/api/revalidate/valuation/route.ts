@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { revalidateTag } from "next/cache";
+import { secureCompare } from "@/lib/bff/secure-compare";
 
 /**
  * 失效 /valuation 的 SSR 缓存（cacheTag "valuation"，cacheLife "hours"）。
@@ -16,7 +17,7 @@ export async function POST(request: NextRequest) {
       { status: 503 },
     );
   }
-  if (request.headers.get("x-internal-token") !== expected) {
+  if (!secureCompare(request.headers.get("x-internal-token"), expected)) {
     return NextResponse.json({ detail: "令牌无效" }, { status: 401 });
   }
   // 第二参数 "hours" 必须与 getCachedValuationIndices 的 cacheLife("hours") 一致。

@@ -132,7 +132,7 @@ def fill_csi(conn, td: date, symbol, source):
 
 def fill_hstech(conn, td: date):
     r = requests.get("https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get"
-                     "?param=hkHSTECH,day,2010-01-01,%s,10,qfq" % td.isoformat(), timeout=20)
+                     "?param=hkHSTECH,day,2010-01-01,%s,10," % td.isoformat(), timeout=20)
     day = r.json()["data"]["hkHSTECH"]["day"]
     rows = []
     with conn.cursor() as cur:

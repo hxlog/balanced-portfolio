@@ -262,7 +262,7 @@ def test_market_daily_rejects_more_than_50_codes(client):
     assert resp.json()["error"]["code"] == "too_many_codes"
 
 
-def test_market_daily_accepts_qfq_adjust(client, monkeypatch):
+def test_market_daily_accepts_hfq_adjust(client, monkeypatch):
     calls: list[dict] = []
 
     def fake_fetch(conn, *, codes, adjust, start, end, limit):
@@ -273,13 +273,13 @@ def test_market_daily_accepts_qfq_adjust(client, monkeypatch):
 
     resp = client.get(
         "/api/v1/market/daily",
-        params={"codes": "600036", "adjust": "qfq"},
+        params={"codes": "600036", "adjust": "hfq"},
         headers=AUTH,
     )
 
     assert resp.status_code == 200
-    assert resp.json()["meta"]["adjust"] == "qfq"
-    assert calls == [{"codes": ["600036"], "adjust": "qfq"}]
+    assert resp.json()["meta"]["adjust"] == "hfq"
+    assert calls == [{"codes": ["600036"], "adjust": "hfq"}]
 
 
 def test_market_daily_rejects_unknown_adjust(client):
@@ -291,6 +291,21 @@ def test_market_daily_rejects_unknown_adjust(client):
 
     assert resp.status_code == 400
     assert resp.json()["error"]["code"] == "invalid_parameter"
+
+
+def test_qfq_is_permanently_rejected_by_public_api(client):
+    """qfq 已于 2026-12-27 永久移除（ddl/100）：所有公开端点都必须拒绝 adjust=qfq。"""
+    assert public_api.ADJUST_MODES == frozenset({"bfq", "hfq"})
+    with pytest.raises(public_api.ApiError) as excinfo:
+        public_api._parse_adjust("qfq")
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.code == "invalid_parameter"
+
+    for params in ({"codes": "000300", "adjust": "qfq"}, {"codes": "000300", "adjust": "QFQ"}):
+        resp = client.get("/api/v1/market/daily", params=params, headers=AUTH)
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "invalid_parameter"
+        assert resp.json()["error"].get("field") == "adjust"
 
 
 @pytest.mark.parametrize("value", ["2024/01/01", "20240101", "not-a-date"])
@@ -721,6 +736,66 @@ def test_bond_yield_rejects_invalid_date(client):
 
     assert resp.status_code == 422
     assert resp.json()["error"]["code"] == "invalid_date"
+
+
+class _BondFakeCursor:
+    def __init__(self, owner: "_BondFakeConn") -> None:
+        self.owner = owner
+
+    def __enter__(self) -> "_BondFakeCursor":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def execute(self, sql: str, params: dict | None = None) -> None:
+        self.owner.executed.append((sql, params or {}))
+
+    def fetchall(self) -> list[tuple]:
+        if self.owner.executed and "bp_source_policy" in self.owner.executed[-1][0]:
+            return [(source,) for source in self.owner.sources]
+        if self.owner.sources:
+            return [(date(2024, 1, 3), 2.5, "%", "cn")]
+        return []
+
+
+class _BondFakeConn:
+    def __init__(self, sources: list[str]) -> None:
+        self.sources = sources
+        self.executed: list[tuple[str, dict]] = []
+
+    def cursor(self) -> _BondFakeCursor:
+        return _BondFakeCursor(self)
+
+
+def test_fetch_bond_yield_uses_policy_filtered_macro_history():
+    conn = _BondFakeConn(["cn"])
+    rows, truncated = public_api._fetch_bond_yield(
+        conn, start=date(2024, 1, 1), end=date(2024, 12, 31), limit=10
+    )
+
+    assert truncated is False
+    assert rows == [
+        {"date": date(2024, 1, 3), "value": 2.5, "unit": "%", "source": "cn"}
+    ]
+    policy_sql, _ = conn.executed[0]
+    assert "bp_source_policy" in policy_sql
+    assert "allow_mcp = TRUE" in policy_sql
+    assert "reviewed_at IS NOT NULL" in policy_sql
+    data_sql, data_params = conn.executed[1]
+    assert "ads.macro_history" in data_sql
+    assert "bp_macro_series" not in data_sql
+    assert "source = ANY(%(sources)s)" in data_sql
+    assert data_params["sources"] == ["cn"]
+    assert data_params["series_code"] == "cn_10y_yield"
+
+
+def test_fetch_bond_yield_default_deny_without_policy():
+    conn = _BondFakeConn([])
+    with pytest.raises(public_api.ApiError) as excinfo:
+        public_api._fetch_bond_yield(conn, start=None, end=None, limit=10)
+    assert excinfo.value.status_code == 403
+    assert excinfo.value.code == "source_not_allowed"
 
 
 # ---------------------------------------------------------------------

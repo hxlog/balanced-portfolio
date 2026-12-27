@@ -6,7 +6,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from . import auth, cache, db
 
 CACHE_TTL_SECONDS = 60
-ADJUST_LABELS = {"bfq": "不复权", "qfq": "前复权", "hfq": "后复权"}
+ADJUST_LABELS = {"bfq": "不复权", "hfq": "后复权"}
 MAX_SEARCH_LIMIT = 30
 
 
@@ -20,7 +20,7 @@ def register_routes(app: FastAPI) -> None:
         q: str | None = Query(None, max_length=50, description="代码/名称关键字（至少2个字符，或配合筛选条件）"),
         type: str | None = Query(None, alias="type", max_length=10, description="stock/index/fund/etf"),
         market: str | None = Query(None, max_length=10, description="SH/SZ/BJ/CSI/HK/US"),
-        adjust: str = Query("bfq", description="行情口径 bfq/qfq/hfq"),
+        adjust: str = Query("bfq", description="行情口径 bfq/hfq"),
         limit: int = Query(30, ge=1, le=MAX_SEARCH_LIMIT),
         offset: int = Query(0, ge=0),
         _user: auth.UserContext | None = Depends(auth.optional_user),
@@ -56,7 +56,7 @@ def register_routes(app: FastAPI) -> None:
         stock_union = """
             SELECT 'stock' AS type, m.stock_code AS code, m.name,
                    COALESCE(m.market, '') AS market, COALESCE(m.industry_l1, '') AS category,
-                   c.last_date AS last_date, 3 AS adjust_count
+                   c.last_date AS last_date, 2 AS adjust_count
             FROM bp_stock_master m
             LEFT JOIN bp_asset_coverage c
               ON c.kind = 'stock' AND c.code = m.stock_code AND c.adjust = %(adjust)s
@@ -127,7 +127,6 @@ def register_routes(app: FastAPI) -> None:
                 "adjust_available": row["type"] != "stock" or (row["adjust_count"] or 0) >= 1,
                 "adjustments": [
                     {"value": "bfq", "label": "不复权"},
-                    {"value": "qfq", "label": "前复权"},
                     {"value": "hfq", "label": "后复权"},
                 ] if row["type"] == "stock" else [{"value": "bfq", "label": "不复权"}],
                 "type_label": {"stock": "股票", "index": "指数", "fund": "基金", "etf": "ETF"}.get(row["type"], row["type"]),

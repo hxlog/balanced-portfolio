@@ -20,8 +20,10 @@ def test_p1_registry_is_valid_and_complete() -> None:
     validate_registry(REGISTRY, SOURCES)
     assert {"a_stock", "hk_stock", "etf", "fund_nav"} <= set(REGISTRY)
     for spec in REGISTRY.values():
-        assert ("qfq" in spec.adjust_modes) == (spec.name in {"a_stock", "etf"})
+        if spec.name in {"a_stock", "etf"}:
+            assert spec.adjust_modes == ("bfq", "hfq")
         for adjust in spec.adjust_modes:
+            assert adjust in ("bfq", "hfq")
             assert spec.anchor[adjust]
             assert spec.target_time[adjust] >= spec.schedule_start[adjust]
 
@@ -40,16 +42,16 @@ def test_registry_rejects_missing_anchor() -> None:
         validate_registry({"a_stock": bad}, SOURCES)
 
 
-def test_registry_rejects_qfq_from_snapshot_only_source() -> None:
+def test_registry_rejects_unsupported_adjust_mode() -> None:
     bad = replace(
         REGISTRY["a_stock"],
-        adjust_modes=("bfq", "qfq"),
-        anchor={"bfq": "tencent_qt", "qfq": "tencent_qt"},
-        fallback={"bfq": (), "qfq": ()},
-        schedule_start={"bfq": time(15, 15), "qfq": time(15, 15)},
-        target_time={"bfq": time(15, 30), "qfq": time(16, 30)},
+        adjust_modes=("bfq", "split"),
+        anchor={"bfq": "tencent_qt", "split": "sina_kline"},
+        fallback={"bfq": (), "split": ()},
+        schedule_start={"bfq": time(15, 15), "split": time(15, 15)},
+        target_time={"bfq": time(15, 30), "split": time(16, 30)},
     )
-    with pytest.raises(RegistryError, match="qfq"):
+    with pytest.raises(RegistryError, match="非法 adjust"):
         validate_registry({"a_stock": bad}, SOURCES)
 
 

@@ -16,32 +16,16 @@ import { useTheme } from "next-themes";
 import QRCode from "qrcode";
 import { useAuth } from "@/lib/auth";
 import { api } from "@/lib/api";
-
-const NAV_LINKS = [
-  { href: "/valuation", label: "指数估值" },
-  { href: "/dashboard", label: "风险平价回测" },
-  { href: "/cffex", label: "股指期货看板" },
-  { href: "/crypto", label: "加密货币看板" },
-  { href: "/otc-derivatives-pricing", label: "场外衍生品定价" },
-  { href: "/methodology", label: "方法论" },
-] as const;
-
-function isActiveLink(pathname: string, href: string) {
-  return (
-    pathname === href
-    || (href === "/dashboard" && pathname.startsWith("/dashboard"))
-    || (href === "/otc-derivatives-pricing" && (pathname === "/otc-derivatives-pricing" || pathname === "/otc-pricing"))
-  );
-}
+import { buildNavLinks, isActiveNavLink } from "@/lib/nav-links";
 
 // 焦点环与 hover 共用同一套语义色；键盘用户可清晰看到当前聚焦的导航项。
 const NAV_FOCUS_CLASS =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 
 function navLinkClass(pathname: string, href: string) {
-  return isActiveLink(pathname, href)
-    ? "bg-accent text-foreground"
-    : "text-muted-foreground hover:text-foreground hover:bg-accent/60";
+  return isActiveNavLink(pathname, href)
+    ? "bg-accent text-foreground font-semibold"
+    : "text-muted-foreground hover:text-foreground hover:bg-accent";
 }
 
 export function Navbar() {
@@ -60,46 +44,38 @@ export function Navbar() {
     setTheme(resolvedTheme === "dark" ? "light" : "dark");
   };
 
-  const links = [
-    ...NAV_LINKS,
-    ...(canManageAssets ? [
-      { href: "/admin/assets" as const, label: "资产管理" },
-    ] : []),
-    ...(isSuperAdmin ? [
-      { href: "/admin/users" as const, label: "用户管理" },
-    ] : []),
-  ];
+  const links = buildNavLinks({ canManageAssets, isSuperAdmin });
 
   return (
     <>
     {email && mustSetup2fa && (
       <Setup2faDialog open onOpenChange={() => {}} onDone={refresh} forced />
     )}
-    <header className="sticky top-0 z-50 w-full border-b border-border bg-background/80 backdrop-blur-md">
-      <div className="container mx-auto max-w-[1600px] px-4 sm:px-6 lg:px-8 flex h-14 sm:h-16 items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
+    <header className="sticky top-0 z-50 w-full border-b border-border bg-background/85 backdrop-blur-md">
+      <div className="container mx-auto max-w-[1600px] px-4 sm:px-6 lg:px-8 flex h-14 sm:h-16 items-center justify-between gap-2 sm:gap-3">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
             <SheetTrigger asChild>
               <Button
                 variant="ghost"
                 size="icon"
-                className="md:hidden shrink-0 text-muted-foreground hover:text-foreground"
-                aria-label="打开菜单"
+                className="xl:hidden shrink-0 text-muted-foreground hover:text-foreground"
+                aria-label="打开导航菜单"
               >
                 <Menu className="w-5 h-5" />
               </Button>
             </SheetTrigger>
-            <SheetContent side="left" className="w-[min(100vw-2rem,20rem)] p-0 flex flex-col h-full">
+            <SheetContent side="left" className="w-[min(100vw-2rem,21rem)] p-0 flex flex-col h-full">
               <SheetHeader className="border-b border-border px-5 py-4 text-left">
                 <SheetTitle className="text-base font-semibold tracking-tight">Balanced Portfolio</SheetTitle>
               </SheetHeader>
-              <nav className="flex flex-col p-3 gap-1">
+              <nav aria-label="移动端主导航" className="flex flex-col p-3 gap-1 overflow-y-auto">
                 {links.map(({ href, label }) => (
                   <SheetClose asChild key={href}>
                     <Link
                       href={href}
-                      aria-current={isActiveLink(pathname, href) ? "page" : undefined}
-                      className={`rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${NAV_FOCUS_CLASS} ${navLinkClass(pathname, href)}`}
+                      aria-current={isActiveNavLink(pathname, href) ? "page" : undefined}
+                      className={`flex w-full items-center rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${NAV_FOCUS_CLASS} ${navLinkClass(pathname, href)}`}
                     >
                       {label}
                     </Link>
@@ -109,18 +85,29 @@ export function Navbar() {
             </SheetContent>
           </Sheet>
 
-          <Link href="/" className={`font-bold tracking-tight text-base sm:text-lg flex items-center gap-2 shrink-0 rounded-md ${NAV_FOCUS_CLASS}`}>
-            <div className="w-6 h-6 rounded bg-primary text-primary-foreground flex items-center justify-center text-xs shrink-0">BP</div>
+          <Link
+            href="/"
+            aria-label="Balanced Portfolio 首页"
+            className={`font-bold tracking-tight text-[15px] sm:text-base flex items-center gap-2 shrink-0 rounded-md ${NAV_FOCUS_CLASS}`}
+          >
+            <svg className="w-5 h-5 shrink-0 text-primary" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <rect x="2" y="4" width="4" height="16" rx="1" fill="currentColor" />
+              <rect x="10" y="9" width="4" height="11" rx="1" fill="currentColor" opacity="0.62" />
+              <rect x="18" y="2" width="4" height="18" rx="1" fill="currentColor" opacity="0.34" />
+            </svg>
             <span className="hidden sm:inline whitespace-nowrap">Balanced Portfolio</span>
           </Link>
 
-          <nav className="hidden md:flex items-center gap-1 text-sm font-medium ml-4 whitespace-nowrap min-w-0 overflow-x-auto overscroll-x-contain">
+          <nav
+            aria-label="主导航"
+            className="ml-2 hidden xl:flex items-center gap-0.5 text-[13px] font-medium whitespace-nowrap min-w-0"
+          >
             {links.map(({ href, label }) => (
               <Link
                 key={href}
                 href={href}
-                aria-current={isActiveLink(pathname, href) ? "page" : undefined}
-                className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1.5 transition-colors ${NAV_FOCUS_CLASS} ${navLinkClass(pathname, href)}`}
+                aria-current={isActiveNavLink(pathname, href) ? "page" : undefined}
+                className={`inline-flex items-center whitespace-nowrap shrink-0 rounded-lg px-2.5 py-1.5 transition-colors ${NAV_FOCUS_CLASS} ${navLinkClass(pathname, href)}`}
               >
                 {label}
               </Link>
@@ -128,7 +115,7 @@ export function Navbar() {
           </nav>
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           <Button variant="ghost" size="icon" asChild>
             <a
               href="https://github.com/hxlog/balanced-portfolio"
@@ -146,7 +133,8 @@ export function Navbar() {
             size="icon"
             onClick={toggleTheme}
             className="text-muted-foreground hover:text-foreground"
-            aria-label="切换主题"
+            aria-label={mounted ? (resolvedTheme === "dark" ? "切换到浅色主题" : "切换到深色主题") : "切换主题"}
+            title={mounted ? (resolvedTheme === "dark" ? "切换到浅色主题" : "切换到深色主题") : "切换主题"}
           >
             {mounted && resolvedTheme === "dark" ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </Button>
@@ -166,7 +154,6 @@ export function Navbar() {
               <LoginDialog onLogin={login} />
             </div>
           )}
-
         </div>
       </div>
     </header>
@@ -624,19 +611,22 @@ function RegisterDialog() {
         </DialogHeader>
         <div className="space-y-3 py-2 text-sm text-muted-foreground">
           <p>由于回测任务占用云服务器资源较多容易造成宕机，笔者云服务器资源有限，暂不开放注册与回测功能，但本产品永久免费且开源，你可以直接部署自己的实例。</p>
-          <p>测试公共账户名和密码都是test1</p>
           <a
-              href="https://github.com/hxlog/balanced-portfolio"
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="在 GitHub 查看 Balanced Portfolio 源代码"
-              title="GitHub"
-              className="text-foreground underline underline-offset-4 hover:text-primary"
-            >https://github.com/hxlog/balanced-portfolio</a>
-          <hr></hr>
-          <p>如需开通体验/讨论交流/开发，请联系刘星宇
-            <br></br>
-            微信号：<span className="font-mono text-foreground">MoreanOvO</span>，微信公众号：微信号：<span className="font-mono text-foreground">槐序的序章</span>。</p>
+            href="https://github.com/hxlog/balanced-portfolio"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="在 GitHub 查看 Balanced Portfolio 源代码"
+            title="GitHub"
+            className="text-foreground underline underline-offset-4 hover:text-primary"
+          >
+            https://github.com/hxlog/balanced-portfolio
+          </a>
+          <hr />
+          <p>
+            如需开通体验/讨论交流/开发，请联系刘星宇
+            <br />
+            微信号：<span className="font-mono text-foreground">MoreanOvO</span>，微信公众号：<span className="font-mono text-foreground">槐序的序章</span>。
+          </p>
         </div>
         <DialogFooter>
           <Button onClick={() => setOpen(false)}>我知道了</Button>

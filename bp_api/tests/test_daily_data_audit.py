@@ -345,3 +345,14 @@ def test_main_writes_output_file(
     assert ada.main(["--date", "2026-11-27", "--output", str(out)]) == 0
     capsys.readouterr()
     assert json.loads(out.read_text(encoding="utf-8"))["stat_date"] == "2026-11-27"
+
+
+def test_expected_hk_trade_date_skips_hk_holiday() -> None:
+    """港股交易日独立于 A 股日历：圣诞 12-25 回退 12-24；10-02 A 股休市但港股开市。"""
+    assert ada.expected_hk_trade_date(object(), date(2026, 12, 25)) == date(2026, 12, 24)
+    assert ada.expected_hk_trade_date(object(), date(2026, 12, 27)) == date(2026, 12, 24)
+    assert ada.expected_hk_trade_date(object(), date(2026, 12, 28)) == date(2026, 12, 28)
+    assert ada.expected_hk_trade_date(object(), date(2026, 10, 2)) == date(2026, 10, 2)
+    assert ada.expected_hk_trade_date(object(), date(2026, 10, 1)) == date(2026, 9, 30)
+    # 12-24 → 12-28 之间港股仅 1 个交易日（12-25 休市、周末不计）
+    assert ada._lag_hk_trading_days(date(2026, 12, 24), date(2026, 12, 28)) == 1

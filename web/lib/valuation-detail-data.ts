@@ -1,5 +1,5 @@
 /**
- * `/valuation/[code]` 的服务端数据层。
+ * `/index-valuation/[code]` 的服务端数据层。
  *
  * 与 `cached-data.ts` 同一形态：`"use cache"` + `cacheLife("hours")` +
  * `cacheTag("valuation")`。后端重算落库后可通过 `POST /api/revalidate/valuation`
@@ -9,7 +9,7 @@
  */
 
 import { cacheLife, cacheTag } from "next/cache";
-import { apiBase } from "./session-server";
+import { apiBase, internalHeaders } from "./session-server";
 
 /** 后端统一响应信封。 */
 export interface ValuationEnvelope {
@@ -18,7 +18,11 @@ export interface ValuationEnvelope {
 }
 
 async function serverFetch<T>(path: string): Promise<T> {
-  const res = await fetch(`${apiBase()}${path}`);
+  const res = await fetch(`${apiBase()}${path}`, {
+    headers: internalHeaders({ Accept: "application/json" }),
+    cache: "no-store",
+    signal: AbortSignal.timeout(10_000),
+  });
   if (!res.ok) {
     throw new Error(`API ${path}: ${res.status}`);
   }

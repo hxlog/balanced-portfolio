@@ -2,17 +2,19 @@ import { desc, eq, gte, isNull, sql } from "drizzle-orm";
 import { db } from "@/lib/db";
 import {
   bpCffexPremiumDaily,
-  bpCryptoFactorIcDaily,
+  bpCryptoIcPublished,
   bpCryptoOiDaily,
   bpDataAuditDaily,
   bpDataFreshness,
+  bpDatasetLineage,
+  bpEtlBacklog,
+  bpEtlDatasetState,
   bpEtlQualityIssue,
   bpEtlSourceHealth,
   bpIndexMaster,
   bpIndexQuoteHealth,
-  bpMarketValuationIndex,
-  bpMviDaily,
 } from "@/lib/db/schema";
+import { queryPublishedMvi } from "@/lib/bff/published-mvi";
 
 function num(v: unknown): number | null {
   if (v === null || v === undefined || v === "") return null;
@@ -31,8 +33,15 @@ export async function queryDataHealthSummary() {
     .toISOString()
     .slice(0, 10);
 
-  const [freshnessRows, indexHealthRes, sourceHealthRes, issueRes, latestAuditDateRes] =
-    await Promise.all([
+  const [
+    freshnessRows,
+    indexHealthRes,
+    sourceHealthRes,
+    issueRes,
+    latestAuditDateRes,
+    datasetStateRows,
+    backlogRows,
+  ] = await Promise.all([
       db.select().from(bpDataFreshness).orderBy(bpDataFreshness.dataset),
       db.execute<{ status: string; cnt: number }>(sql`
         SELECT status, count(*)::int AS cnt
@@ -71,6 +80,27 @@ export async function queryDataHealthSummary() {
       db
         .select({ maxDate: sql<string | null>`max(${bpDataAuditDaily.statDate})` })
         .from(bpDataAuditDaily),
+      db
+        .select()
+        .from(bpEtlDatasetState)
+        .orderBy(bpEtlDatasetState.dataset, bpEtlDatasetState.adjust),
+      // 未完成补齐的缺口（按数据集聚合，不含内部 symbol / 重试细节）。
+      db.execute<{
+        dataset: string;
+        pending: number;
+        oldest_trade_date: string | null;
+        newest_trade_date: string | null;
+        max_attempts: number | null;
+      }>(sql`
+        SELECT dataset,
+               count(*)::int AS pending,
+               min(trade_date)::text AS oldest_trade_date,
+               max(trade_date)::text AS newest_trade_date,
+               max(attempts)::int AS max_attempts
+        FROM ${bpEtlBacklog}
+        GROUP BY dataset
+        ORDER BY pending DESC, dataset
+      `),
     ]);
 
   const latestAuditDate = latestAuditDateRes[0]?.maxDate ?? null;
@@ -133,10 +163,29 @@ export async function queryDataHealthSummary() {
         status: c.status,
       })),
     },
+    // 各 ETL 数据集进度（追上哪一天）与待补缺口（按数据集聚合）。
+    dataset_state: datasetStateRows.map((d) => ({
+      dataset: d.dataset,
+      adjust: d.adjust,
+      last_success_date: isoDate(d.lastSuccessDate),
+      updated_at: d.updatedAt.toISOString(),
+    })),
+    backlog: (backlogRows.rows ?? []).map((b) => ({
+      dataset: b.dataset,
+      pending: Number(b.pending || 0),
+      oldest_trade_date: b.oldest_trade_date,
+      newest_trade_date: b.newest_trade_date,
+      max_attempts: b.max_attempts == null ? null : Number(b.max_attempts),
+    })),
   };
 }
 
 export async function queryDataDictionary() {
+  const lineageRows = await db
+    .select()
+    .from(bpDatasetLineage)
+    .orderBy(bpDatasetLineage.dataset, bpDatasetLineage.lineageId)
+    .limit(200);
   const countsRes = await db.execute<{
     stocks: number;
     indices_active: number;
@@ -162,6 +211,16 @@ export async function queryDataDictionary() {
   return {
     updated_at: new Date().toISOString(),
     counts,
+    lineage: lineageRows.map((row) => ({
+      dataset: row.dataset,
+      source_schema: row.sourceSchema,
+      source_table: row.sourceTable,
+      target_schema: row.targetSchema,
+      target_table: row.targetTable,
+      relation_kind: row.relationKind,
+      method_version: row.methodVersion,
+      notes: row.notes,
+    })),
     domains: [
       {
         id: "a_shares",
@@ -169,7 +228,7 @@ export async function queryDataDictionary() {
         coverage: `${counts.stocks} 只在市 A 股`,
         schedule: "每个交易日收盘后增量同步（16:30 CST）",
         sources: "腾讯财经 / 东方财富 / 新浪财经（多源交叉验证，零 akshare）",
-        adjust_modes: ["bfq（不复权）", "qfq（前复权）", "hfq（后复权，回测/风险专用）"],
+        adjust_modes: ["bfq（不复权）", "hfq（后复权，回测/风险专用）"],
         fields: [
           { name: "stock_code", type: "TEXT", unit: "6位代码", desc: "A股证券代码（如 600519）" },
           { name: "open/high/low/close", type: "NUMERIC", unit: "CNY", desc: "日线 OHLC 价格" },
@@ -246,54 +305,86 @@ export async function queryDataDictionary() {
 }
 
 export async function queryHomePulse() {
-  const [mviDailyRows, mviLegacyRows, cffexDateRes, btcOiRows, btcIcRows] =
+  // 来源政策默认拒绝：首页脉冲读取 CFFEX 基差 / Binance Duo 前必须确认
+  // allow_web=true 且 reviewed_at 非空；政策表缺失或查询失败一律按拒绝处理。
+  let policyRows: Array<{
+    dataset: string;
+    source: string;
+    allow_web: boolean | null;
+    reviewed_at: unknown;
+  }> = [];
+  try {
+    const res = await db.execute<{
+      dataset: string;
+      source: string;
+      allow_web: boolean | null;
+      reviewed_at: unknown;
+    }>(sql`
+      SELECT dataset, source, allow_web, reviewed_at
+      FROM public.bp_source_policy
+      WHERE (dataset = 'cffex_basis' AND source = 'cffex')
+         OR (dataset = 'binance_duo' AND source = 'binance_vision')
+    `);
+    policyRows = res.rows ?? [];
+  } catch {
+    policyRows = [];
+  }
+  const policyAllowed = (dataset: string, source: string) =>
+    policyRows.some(
+      (r) =>
+        r.dataset === dataset &&
+        r.source === source &&
+        r.allow_web === true &&
+        r.reviewed_at !== null &&
+        r.reviewed_at !== undefined,
+    );
+  const cffexAllowed = policyAllowed("cffex_basis", "cffex");
+  const cryptoOiAllowed = policyAllowed("binance_duo", "binance_vision");
+
+  const [publishedMvi, cffexDateRes, btcOiRows, btcIcRows] =
     await Promise.all([
-      db.select().from(bpMviDaily).orderBy(desc(bpMviDaily.tradeDate)).limit(1),
-      db
-        .select()
-        .from(bpMarketValuationIndex)
-        .orderBy(desc(bpMarketValuationIndex.asOf))
-        .limit(1),
-      db
-        .select({ maxTd: sql<string | null>`max(${bpCffexPremiumDaily.tradeDate})` })
-        .from(bpCffexPremiumDaily),
-      db
-        .select()
-        .from(bpCryptoOiDaily)
-        .where(
-          sql`${bpCryptoOiDaily.asset} IN ('BINANCE_TOTAL', 'BTC')`,
-        )
-        .orderBy(desc(bpCryptoOiDaily.tradeDate))
-        .limit(6),
-      db
-        .select()
-        .from(bpCryptoFactorIcDaily)
-        .where(eq(bpCryptoFactorIcDaily.asset, "BTC"))
-        .orderBy(desc(bpCryptoFactorIcDaily.asOf))
-        .limit(6),
+      queryPublishedMvi("3y"),
+      cffexAllowed
+        ? db
+            .select({ maxTd: sql<string | null>`max(${bpCffexPremiumDaily.tradeDate})` })
+            .from(bpCffexPremiumDaily)
+        : Promise.resolve([{ maxTd: null as string | null }]),
+      cryptoOiAllowed
+        ? db
+            .select()
+            .from(bpCryptoOiDaily)
+            .where(
+              sql`${bpCryptoOiDaily.asset} IN ('BINANCE_TOTAL', 'BTC')`,
+            )
+            .orderBy(desc(bpCryptoOiDaily.tradeDate))
+            .limit(6)
+        : Promise.resolve([] as Array<typeof bpCryptoOiDaily.$inferSelect>),
+      // 公开首页只读已审批视图 bp_crypto_ic_published，不直接读研究表（ddl/88）；
+      // 同时受 binance_duo 的 allow_web 来源政策门控（拒绝时不查询，避免视图缺失导致 500）。
+      cryptoOiAllowed
+        ? db
+            .select()
+            .from(bpCryptoIcPublished)
+            .where(eq(bpCryptoIcPublished.asset, "BTC"))
+            .orderBy(desc(bpCryptoIcPublished.asOf))
+            .limit(6)
+        : Promise.resolve([] as Array<typeof bpCryptoIcPublished.$inferSelect>),
     ]);
 
-  const mviRow = mviDailyRows[0];
-  const mviLegacy = mviLegacyRows[0];
-  const mvi = mviRow
+  const latestMvi = publishedMvi.latest;
+  const mvi = latestMvi
     ? {
-        trade_date: isoDate(mviRow.tradeDate),
-        mvi: num(mviRow.mvi),
-        valuation_score: num(mviRow.valuationScore),
-        risk_score: num(mviRow.riskScore),
-        regime: mviRow.regime,
-        ic_mvi_1y: num(mviRow.icMvi1y),
+        as_of: latestMvi.as_of,
+        trade_date: latestMvi.as_of,
+        mvi: latestMvi.mvi,
+        valuation_score: latestMvi.valuation_score,
+        risk_score: latestMvi.risk_score,
+        regime: latestMvi.regime,
+        method_version: latestMvi.method_version,
+        ic_mvi_1y: publishedMvi.validation?.rank_ic ?? null,
+        icir_1y: publishedMvi.validation?.icir ?? null,
       }
-    : mviLegacy
-      ? {
-          trade_date: isoDate(mviLegacy.asOf),
-          mvi: num(mviLegacy.mvi),
-          valuation_score: null,
-          risk_score: num(mviLegacy.riskScore),
-          regime: mviLegacy.zone,
-          ic_mvi_1y: null,
-        }
-      : null;
+    : null;
 
   const latestCffexDate = cffexDateRes[0]?.maxTd ?? null;
   const cffexRows = latestCffexDate

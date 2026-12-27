@@ -48,6 +48,11 @@ class QuoteRow:
     adjust: str = "bfq"
 
 
+def open_connection(db: DBConfig) -> psycopg.Connection:
+    """打开一个独立连接（调用方负责 commit/rollback/close；供显式管理生命周期的调用方）。"""
+    return psycopg.connect(db.conninfo())
+
+
 @contextmanager
 def connect(db: DBConfig) -> Iterator[psycopg.Connection]:
     conn = psycopg.connect(db.conninfo())

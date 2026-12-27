@@ -11,7 +11,7 @@ import time
 
 from bp_etl.config import load_etl_config
 from bp_etl.datasets import get_runners
-from bp_etl.orchestrator import Orchestrator
+from bp_etl.orchestrator import CN, Orchestrator
 from bp_etl.registry import REGISTRY
 
 
@@ -116,6 +116,7 @@ def cmd_service(_args: argparse.Namespace) -> int:
             time.sleep(3600)
     orch = Orchestrator(config, runners=get_runners(config))
     memory_min = int(os.getenv("BP_ETL_MIN_MEM_MB", "500") or "500")
+    critical_min = int(os.getenv("BP_ETL_CRITICAL_MEM_MB", "120") or "120")
     logger = logging.getLogger(__name__)
     logger.info("bp-etl service 启动: mode=%s relay_sg=%s relay2=%s", config.mode, config.relay_sg, config.relay_prologue)
 
@@ -124,21 +125,40 @@ def cmd_service(_args: argparse.Namespace) -> int:
         return dt_time(15, 0) <= now <= dt_time(23, 0)
 
     while True:
-        available = mem_available_mb()
-        if available is not None and available < memory_min:
-            logger.warning("可用内存 %sMB < %sMB，ETL 暂停本轮（等待重活结束）", available, memory_min)
-            time.sleep(120)
-            continue
         try:
+            available = mem_available_mb()
+            # 内存分级：极低（< critical）整轮暂停；偏低（< memory_min）只暂停重活 backlog，
+            # 当日波次照常（12-24/25 晚间整轮内存门跳过 hk_stock/fund_nav 导致漏日）。
+            if available is not None and available < critical_min:
+                logger.warning(
+                    "可用内存 %sMB < %sMB（极低），ETL 暂停本轮（等待重活结束）",
+                    available, critical_min,
+                )
+                time.sleep(120)
+                continue
+            low_mem = available is not None and available < memory_min
             due = orch.run_due()
             ran = any(not getattr(item, "skipped", True) for item in due)
             # 收盘优先窗口内：只要有计划波次在进行/刚完成，就先不跑 backlog（避免长尾拖慢当日 SLA）
-            now_time = orch.now_fn().time() if hasattr(orch, "now_fn") else __import__("datetime").datetime.now().time()
+            now_time = orch._now_fn().astimezone(CN).time()
             if not _in_priority_window(now_time) and not ran:
-                orch.run_backlog(limit=1)
+                if low_mem:
+                    logger.warning(
+                        "可用内存 %sMB < %sMB，跳过 backlog 本轮（等待重活结束）",
+                        available, memory_min,
+                    )
+                else:
+                    orch.run_backlog(limit=1)
+        except KeyboardInterrupt:
+            logger.info("bp-etl 收到中断信号，退出")
+            return 0
         except Exception:  # noqa: BLE001 - 单轮失败不终止常驻
             logger.exception("ETL 轮次异常（继续下一轮）")
-        time.sleep(60)
+        try:
+            time.sleep(60)
+        except KeyboardInterrupt:
+            logger.info("bp-etl 收到中断信号，退出")
+            return 130
 
 
 def cmd_health(args: argparse.Namespace) -> int:

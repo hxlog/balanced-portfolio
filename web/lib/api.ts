@@ -149,8 +149,16 @@ export const OTC_STATUS_LABELS: Record<string, string> = {
 };
 
 export interface OtcUnderlying { symbol: string; source: string; name: string | null; asset_class?: string | null; }
-export interface OtcCalendarDay { date: string; is_trading: boolean; confidence: "official" | "estimated" | "custom"; }
-export interface OtcObservationDate { requested: string; effective: string | null; rolled: boolean; }
+export interface OtcCalendarDay { date: string; is_trading: boolean; confidence: "official" | "estimated" | "custom"; note?: string | null; }
+export interface OtcObservationDate { requested: string; effective: string | null; rolled: boolean; trading_days?: number | null; }
+export interface OtcBus252Info {
+  start_date: string;
+  effective_start_date?: string;
+  maturity_date: string;
+  effective_maturity_date?: string;
+  trading_days_total: number;
+  day_basis: number;
+}
 export interface OtcGreeks { delta?: number; gamma?: number; vega?: number; theta?: number; rho?: number; }
 export interface OtcChart {
   dates: string[];
@@ -163,7 +171,8 @@ export interface OtcChart {
   lock_area: [string, string] | null;
   lock_end?: string | null;
   ko_observation_dates?: string[];
-  events: { type: string; date: string; level: number; terminated?: boolean }[];
+  ko_observation_payments?: { observation_date: string; payment_date: string | null }[];
+  events: { type: string; date: string; level: number | null; terminated?: boolean; payment_date?: string | null }[];
   s0: number;
   valuation_date: string;
   pnl?: (number | null)[];
@@ -224,6 +233,10 @@ export interface OtcPriceInput {
   vol: number;
   notional: number;
   day_count: string;
+  /** 票息/补偿应计时钟（金标默认 ACT365） */
+  coupon_day_count?: string;
+  /** 折现与解析期限时钟（金标默认 BUS252） */
+  discount_day_count?: string;
   t_step_per_year?: number;
   n_paths?: number;
   seed?: number;
@@ -248,6 +261,9 @@ export interface OtcPriceInput {
   reset_call_parti?: number | null;
   // barrier
   rebate?: number | null;
+  /** fixed = 固定金额；annualized = 年化累计补偿（rebate_rate 年化） */
+  rebate_mode?: "fixed" | "annualized";
+  rebate_rate?: number | null;
   parti?: number | null;
   updown?: string | null;
   inout?: string | null;
@@ -271,7 +287,7 @@ export const ASSET_CATEGORY_LABELS: Record<string, string> = Object.fromEntries(
 export const ASSET_ADJUST_OPTIONS = [
   { value: "bfq", label: "不复权" },
   { value: "hfq", label: "后复权" },
-] as const;  // qfq（前复权）已停用
+] as const;
 
 export const ADJUST_LABEL: Record<string, string> = Object.fromEntries(
   ASSET_ADJUST_OPTIONS.map((o) => [o.value, o.label]),
@@ -284,7 +300,7 @@ export interface Asset {
   name?: string;
   asset_class?: string;
   vendor?: string;   // 数据供应商中文短名(东财/新浪/腾讯/中金所/中债)
-  adjust?: string;   // 复权: bfq/hfq(仅 ETF; 缺省视为不复权; qfq 已停用)
+  adjust?: string;   // 复权: bfq/hfq(仅 ETF; 缺省视为不复权)
   logical_source?: string;  // 逻辑源分组(etf/cn_index/hk_index/global_index/...), 用于隐藏物理 vendor
   last_clean_date?: string | null;  // 该资产最新清洗日
   /** 该资产**最早**清洗日(DDL 50); 仅 with_count 校正路径与回填迁移写入, 老库可能为 null */
@@ -841,7 +857,7 @@ export const api = {
   otcObservationDates: (input: {
     start_date: string; maturity_date: string; dates?: string[]; freq_months?: number; lock_term_months?: number;
   }) =>
-    req<{ dates: OtcObservationDate[] }>("/api/otc/observation-dates", {
+    req<{ dates: OtcObservationDate[]; bus252?: OtcBus252Info }>("/api/otc/observation-dates", {
       method: "POST", body: JSON.stringify(input),
     }),
   otcVolatility: (symbols: string[], windows: number[], source?: string) =>

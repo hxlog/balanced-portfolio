@@ -100,13 +100,36 @@ def register_routes(app: FastAPI) -> None:
     def otc_observation_dates(payload: ObservationDatesIn) -> dict:
         with db.get_conn() as conn:
             cal = rotc.load_calendar_view(conn, payload.start_date, payload.maturity_date)
+        # 与定价引擎同口径：起始日/到期日非交易日按 following 递延到交易日后再生成观察日与 BUS252 计数。
+        eff_start = cal.roll(payload.start_date, "following") or payload.start_date
+        eff_maturity = cal.roll(payload.maturity_date, "following") or payload.maturity_date
         if payload.dates:
-            return {"dates": roll_dates(payload.dates, cal)}
-        dates = gen_ko_observation_dates(
-            payload.start_date, payload.maturity_date, cal,
-            freq_months=payload.freq_months, lock_term_months=payload.lock_term_months,
-        )
-        return {"dates": [{"requested": d.isoformat(), "effective": d.isoformat(), "rolled": False} for d in dates]}
+            rolled = roll_dates(payload.dates, cal)
+        else:
+            dates = gen_ko_observation_dates(
+                eff_start, eff_maturity, cal,
+                freq_months=payload.freq_months, lock_term_months=payload.lock_term_months,
+            )
+            rolled = [{"requested": d.isoformat(), "effective": d.isoformat(), "rolled": False} for d in dates]
+        # BUS252 计数：每个有效观察日距有效起始日的交易日数（= business_offset，含端点为 effective 当日），
+        # 以及有效起止日之间的总交易日数（折现/年化的 BUS252 分母口径）。
+        for item in rolled:
+            eff = item.get("effective")
+            try:
+                item["trading_days"] = cal.business_offset(eff_start, date.fromisoformat(eff)) if eff else None
+            except (TypeError, ValueError):
+                item["trading_days"] = None
+        return {
+            "dates": rolled,
+            "bus252": {
+                "start_date": payload.start_date.isoformat(),
+                "effective_start_date": eff_start.isoformat(),
+                "maturity_date": payload.maturity_date.isoformat(),
+                "effective_maturity_date": eff_maturity.isoformat(),
+                "trading_days_total": cal.business_offset(eff_start, eff_maturity),
+                "day_basis": 252,
+            },
+        }
 
     # ---------------------------------------------------------------
     # 历史波动率 (指数)

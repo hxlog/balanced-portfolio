@@ -42,6 +42,9 @@ def _scale(value: Any, scale: float) -> float | None:
 class ETFRunner:
     spec = REGISTRY["etf"]
 
+    # 实时快照口径（qt 批量只给当日），不能按历史日期重放
+    snapshot_adjusts = ("bfq",)
+
     def universe(self, conn: Any) -> list[str]:
         with conn.cursor() as cur:
             cur.execute(UNIVERSE_SQL)

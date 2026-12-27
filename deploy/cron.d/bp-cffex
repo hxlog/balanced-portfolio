@@ -1,0 +1,4 @@
+# 中金所股指期货日行情：收盘后高频轮询（官方数据约15:30后可用），守住当日 T+0
+30,40,50 15 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-cffex.lock nice -n 12 ionice -c2 -n7 .venv/bin/python -m bp_ingest cffex-incremental >> /var/log/bp-cffex.log 2>&1
+*/10 16-23 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-cffex.lock nice -n 12 ionice -c2 -n7 .venv/bin/python -m bp_ingest cffex-incremental >> /var/log/bp-cffex.log 2>&1
+0 2 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-cffex.lock nice -n 12 ionice -c2 -n7 .venv/bin/python -m bp_ingest cffex-incremental >> /var/log/bp-cffex.log 2>&1

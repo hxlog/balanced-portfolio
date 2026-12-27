@@ -69,7 +69,7 @@ DATASET_KEYS: tuple[str, ...] = tuple(spec.key for spec in DATASETS)
 _SPEC_BY_KEY: dict[str, DatasetSpec] = {spec.key: spec for spec in DATASETS}
 
 #: 不在 8 类徽标内、但同表记录的扩展数据集（meta.extra 暴露给 admin/UI 降级提示）。
-EXTRA_DATASETS: tuple[str, ...] = ("market_valuation", "risk_free")
+EXTRA_DATASETS: tuple[str, ...] = ("market_valuation", "risk_free", "crypto_oi_ic")
 EXTRA_SPECS: dict[str, DatasetSpec] = {
     # 市场估值快照：21:20 抓取（新浪免费源），前端可据此显示 stale/unavailable
     "market_valuation": DatasetSpec(
@@ -80,6 +80,12 @@ EXTRA_SPECS: dict[str, DatasetSpec] = {
     "risk_free": DatasetSpec(
         "risk_free", "10Y 国债收益率", (21, 40), "risk_free",
         "bp_ingest.risk_free",
+    ),
+    # 加密合约 OI 日频 + 因子 IC（UTC 自然日 00:00 收盘，次日 09:00 CST/01:00 UTC 后应到；
+    # confirm_hhmm 对 crypto_oi_ic 按 UTC 解释，见 expected_trade_date）
+    "crypto_oi_ic": DatasetSpec(
+        "crypto_oi_ic", "加密合约 OI 与因子 IC", (1, 0), "crypto_oi_ic",
+        "bp_ingest.crypto_oi_ic",
     ),
 }
 EXTRA_LABELS: dict[str, str] = {key: spec.label for key, spec in EXTRA_SPECS.items()}
@@ -243,6 +249,43 @@ def latest_trading_day(
     return candidate
 
 
+def _is_hk_holiday(day: dt.date) -> bool:
+    """港交所公众假期（bp_ingest.holidays_hk 静态宪报清单；缺失时按非假期处理）。"""
+    try:
+        from bp_ingest.holidays_hk import is_hk_holiday  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return False
+    return is_hk_holiday(day)
+
+
+def _hk_trading_day_on_or_before(day: dt.date) -> dt.date:
+    """<= day 的最近港股交易日（工作日且非港交所公众假期）。"""
+    cur = day
+    for _ in range(40):
+        if cur.isoweekday() <= 5 and not _is_hk_holiday(cur):
+            return cur
+        cur -= dt.timedelta(days=1)
+    return cur
+
+
+def _hk_trading_days_between(start: dt.date, end: dt.date) -> list[dt.date]:
+    """(start, end] 的港股交易日（升序）。"""
+    out: list[dt.date] = []
+    cur = start + dt.timedelta(days=1)
+    while cur <= end:
+        if cur.isoweekday() <= 5 and not _is_hk_holiday(cur):
+            out.append(cur)
+        cur += dt.timedelta(days=1)
+    return out
+
+
+def _hk_trading_days_range(start: dt.date, end: dt.date) -> list[dt.date]:
+    """[start, end] 的港股交易日（升序）。"""
+    return [start, *_hk_trading_days_between(start, end)] if (
+        start.isoweekday() <= 5 and not _is_hk_holiday(start)
+    ) else _hk_trading_days_between(start, end)
+
+
 def expected_trade_date(
     spec: DatasetSpec,
     now: dt.datetime,
@@ -251,8 +294,27 @@ def expected_trade_date(
     """某类数据「应到」的交易日。
 
     当日是交易日且现在未过该类的收盘确认时点 -> 前一交易日；否则 -> 最近交易日。
+    港股行情（hk_stock）以港股交易日为准：A 股交易日但港交所休市（如圣诞 12-25）
+    不是应到日，回退到最近一个港股交易日。
     """
     now = now.astimezone(CN) if now.tzinfo is not None else now.replace(tzinfo=CN)
+    if spec.key == "crypto_oi_ic":
+        # 加密按 UTC 自然日结算：UTC 日 D 完整数据在 D+1 的 confirm_hhmm（UTC）后应到。
+        utc_now = now.astimezone(dt.timezone.utc)
+        cutoff = dt.time(*spec.confirm_hhmm)
+        day = utc_now.date()
+        if utc_now.timetz().replace(tzinfo=None) < cutoff:
+            day -= dt.timedelta(days=1)
+        return day - dt.timedelta(days=1)
+    if spec.key == "hk_stock":
+        # 港股交易日独立于 A 股日历：工作日且非港交所公众假期（A 股休市而港股开市的日子
+        # 如国庆期间仍是港股应到日；A 股开市而港股休市的日子如圣诞不是）。
+        candidate = _hk_trading_day_on_or_before(now.date())
+        if candidate == now.date():
+            cutoff = dt.time(*spec.confirm_hhmm)
+            if now.timetz().replace(tzinfo=None) < cutoff:
+                return _hk_trading_day_on_or_before(candidate - dt.timedelta(days=1))
+        return candidate
     candidate = latest_trading_day(trading_days, now.date())
     if candidate is None:
         return None
@@ -801,8 +863,12 @@ def _load_index_coverage(
             "as_of": _iso_cst((stored_row or {}).get("as_of")),
             "source": "bp_data_freshness.meta",
         }
+    # 港股公众假期（如 12-25 圣诞）A 股交易日但港股休市：港股指数当日无行情，
+    # 兜底统计把港股从分子/分母同时剔除，避免把正常休市算成覆盖不足。
+    hk_holiday = expected is not None and _is_hk_holiday(expected)
+    market_filter = " AND market <> 'HK'" if hk_holiday else ""
     total = _scalar_or_none(
-        conn, "SELECT count(*) FROM bp_index_master WHERE is_tracked = TRUE"
+        conn, "SELECT count(*) FROM bp_index_master WHERE is_tracked = TRUE" + market_filter
     )
     total_int = int(total) if total else 0
     covered: Optional[int] = None
@@ -811,7 +877,7 @@ def _load_index_coverage(
             conn,
             "SELECT count(DISTINCT q.symbol) FROM bp_index_quote_daily q"
             " JOIN bp_index_master m ON m.index_code = q.symbol AND m.is_tracked = TRUE"
-            " WHERE q.adjust = 'bfq' AND q.trade_date = %s",
+            " WHERE q.adjust = 'bfq' AND q.trade_date = %s" + market_filter.replace("market", "m.market"),
             (expected,),
         )
         covered = int(value) if value is not None else None
@@ -886,16 +952,22 @@ def build_payload(
     stored = load_stored_rows(conn)
     derived = derive_as_of(conn)
 
-    items = [
-        _build_item(
-            spec,
-            stored.get(spec.key),
-            derived.get(spec.derive_key),
-            expected_trade_date(spec, current, trading_days),
-            trading_days,
+    hk_days = _hk_trading_days_range(
+        current.date() - dt.timedelta(days=800), current.date() + dt.timedelta(days=1)
+    )
+    items = []
+    for spec in DATASETS:
+        # 港股类用独立港股交易日历算 lag（避免把港交所休市日算作落后交易日）
+        spec_days = hk_days if spec.key == "hk_stock" else trading_days
+        items.append(
+            _build_item(
+                spec,
+                stored.get(spec.key),
+                derived.get(spec.derive_key),
+                expected_trade_date(spec, current, spec_days),
+                spec_days,
+            )
         )
-        for spec in DATASETS
-    ]
 
     dated = [dt.date.fromisoformat(item["as_of"]) for item in items if item["as_of"]]
     latest_complete = min(dated) if dated else None

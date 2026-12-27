@@ -2,7 +2,7 @@
 """A 股日增量 ETL（服务器运行）：腾讯批量快照 → bp_stock_quote_daily.bfq。
 
 --mode daily   批量快照（1 请求/60 只，全市场约 90 请求，1~2 分钟），仅收盘确认后写入当日 bfq；
---mode weekly  近 N 天三口径 kline 增量（腾讯逐只，约 15k 请求，10 分钟内）。
+--mode weekly  近 N 天两口径 kline 增量（腾讯逐只，约 15k 请求，10 分钟内）。
 
 用法：
   python scripts/incremental_stock_quotes.py --mode daily
@@ -152,7 +152,7 @@ def fetch_kline_chunk(session, symbol: str, start: date, end: date, adjust: str)
     except Exception:
         return []
     data = (payload.get("data") or {}).get(symbol) or {}
-    key = {"bfq": "day", "qfq": "qfqday", "hfq": "hfqday"}[adjust]
+    key = {"bfq": "day", "hfq": "hfqday"}[adjust]
     out = []
     for row in data.get(key) or []:
         try:
@@ -167,7 +167,7 @@ def run_weekly(days: int, threads: int, start_year: int | None = None) -> int:
     end = datetime.now(CN).date()
     start = date(start_year, 1, 1) if start_year else end - timedelta(days=days)
     stocks = universe()
-    tasks = [(code, market, adjust) for code, market in stocks for adjust in ("bfq", "qfq", "hfq")]
+    tasks = [(code, market, adjust) for code, market in stocks for adjust in ("bfq", "hfq")]
     sql = (
         "INSERT INTO bp_stock_quote_daily"
         " (symbol, trade_date, source, adjust, open, high, low, close, volume)"

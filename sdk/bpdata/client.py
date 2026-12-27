@@ -42,7 +42,7 @@ _DEFAULT_TIMEOUT = 30.0
 _MAX_RETRIES = 3
 _BACKOFF_BASE = 1.0
 _BACKOFF_CAP = 60.0
-_ADJUST_MODES = frozenset({"bfq", "qfq", "hfq"})
+_ADJUST_MODES = frozenset({"bfq", "hfq"})
 
 CodeInput = str | Sequence[str]
 ListInput = str | Sequence[str] | None
@@ -231,7 +231,7 @@ def _single_code(code: str) -> str:
 def _normalize_adjust(adjust: str) -> str:
     value = str(adjust).strip().lower()
     if value not in _ADJUST_MODES:
-        raise ValueError("adjust 仅支持 bfq / qfq / hfq")
+        raise ValueError("adjust 仅支持 bfq / hfq")
     return value
 
 

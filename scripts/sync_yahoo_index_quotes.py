@@ -112,6 +112,38 @@ def fetch_chart(symbol: str):
     raise RuntimeError(f"yahoo {symbol} failed: {last}")
 
 
+def normalize_rows(rows: list[tuple]) -> list[tuple]:
+    """过滤周末伪行并修正无效 OHLC（Yahoo 合成指数偶发周末行 / open=0）。
+
+    - 周末行（周六/周日）：指数市场周末不休市也不交易，Yahoo 合成序列偶发给
+      「停更残值」周末行（如 704843L 2026-12-26/27），入库会污染 raw_max 与审计；
+    - 无效 OHLC：open/high/low 缺失或 <=0 时以 close 兜底，并保证
+      high >= max(open, close)、low <= min(open, close)（如 750108 open=0）。
+    """
+    out: list[tuple] = []
+    for d, close, op, hi, lo, vol in rows:
+        if close is None or float(close) <= 0:
+            continue
+        if d.isoweekday() >= 6:
+            continue
+        c = float(close)
+
+        def _pos(v):
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                return None
+            return fv if fv > 0 else None
+
+        o = _pos(op) or c
+        h = _pos(hi) or c
+        l = _pos(lo) or c
+        h = max(h, o, c)
+        l = min(l, o, c)
+        out.append((d, c, o, h, l, vol))
+    return out
+
+
 def main() -> int:
     env = load_env()
     conn = psycopg.connect(host="127.0.0.1", port=int(env.get("PGPORT", "5432")),
@@ -127,6 +159,10 @@ def main() -> int:
                 if "http 429" in str(exc):
                     print("warn: Yahoo rate limited, abort remaining symbols this run", file=sys.stderr)
                     break
+                continue
+            rows = normalize_rows(rows)
+            if not rows:
+                print(f"warn: {code} no valid rows after normalization", file=sys.stderr)
                 continue
             prev = None
             payload = []

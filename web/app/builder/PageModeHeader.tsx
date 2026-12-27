@@ -61,29 +61,3 @@ export function PageModeHeader({
     </div>
   );
 }
-
-/**
- * 居中页面容器：统一 max-width 与左右内边距，可选为 Dashboard 的 TOC 预留左侧留白。
- * 供 page.tsx（服务端）/ 客户端组件复用；不透传任意 DOM 属性，保持窄接口。
- */
-export function CenteredPageContainer({
-  children,
-  reserveToc = false,
-  className,
-}: {
-  children: ReactNode;
-  /** Dashboard 专用：lg 起预留 TOC 占位，使模式条/内容列与四象限模式对齐。 */
-  reserveToc?: boolean;
-  className?: string;
-}) {
-  return (
-    <div
-      className={cn(
-        "mx-auto w-full max-w-[1600px] px-4 sm:px-6",
-        className,
-      )}
-    >
-      <div className={cn(reserveToc && TOC_GUTTER_CLASS)}>{children}</div>
-    </div>
-  );
-}

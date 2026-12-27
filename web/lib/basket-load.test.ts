@@ -5,6 +5,7 @@ import {
   basketItemFromRecordAsset,
   basketItemsFromRecord,
   findPoolAsset,
+  formatBandPctInput,
 } from "./basket-load";
 import type { BasketRecord } from "./basket-types";
 
@@ -128,6 +129,7 @@ describe("basketFormFromRecord", () => {
       riskFreePct: 2.1,
       start: "2022-01-04",
       end: "2026-11-27",
+      riskBudget: null,
     });
   });
 
@@ -145,9 +147,38 @@ describe("basketFormFromRecord", () => {
     );
     expect(form.lookbackDays).toBe(156);
     expect(form.bandPct).toBe(5);
-    expect(form.riskFreePct).toBe(0);
+    expect(formatBandPctInput(form.bandPct)).toBe("5.00");
+    expect(form.riskFreePct).toBe(1.5);
     expect(form.start).toBeNull();
     expect(form.end).toBeNull();
+    expect(form.riskBudget).toBeNull();
+  });
+
+  it("preserves explicit 0 overrides and maps stored risk_budget incl. explicit 0", () => {
+    const form = basketFormFromRecord(
+      basketRecord({
+        params: {
+          lookback_days: 120,
+          rebalance_band: 0,
+          risk_free: 0,
+          risk_budget: {
+            "510300@etf_em": 0.6,
+            "600036@stock_sina": "0",
+            "MISSING@etf_em": 0.4,
+            "BAD@etf_em": -1,
+            "TEXT@etf_em": "oops",
+          },
+        },
+      }),
+    );
+    expect(form.lookbackDays).toBe(120);
+    expect(form.bandPct).toBe(0);
+    expect(form.riskFreePct).toBe(0);
+    expect(form.riskBudget).toEqual({
+      "510300@etf_em": 0.6,
+      "600036@stock_sina": 0,
+      "MISSING@etf_em": 0.4,
+    });
   });
 
   it("clamps lookback to at least 2 trading days", () => {

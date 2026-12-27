@@ -45,6 +45,8 @@ module.exports = {
         BP_SITE_URL: process.env.BP_SITE_URL || "http://localhost:3000",
         // 内部缓存失效令牌：估值/加密采集任务落库后调用 /api/revalidate/*
         BP_INTERNAL_REVALIDATE_TOKEN: process.env.BP_INTERNAL_REVALIDATE_TOKEN || "",
+        // Next → FastAPI 内部头（X-Internal-Secret）；须与 FastAPI 的 BP_INTERNAL_SECRET 同值
+        BP_INTERNAL_SECRET: process.env.BP_INTERNAL_SECRET || "",
         // umami 埋点: 由 deploy.sh 的 `set -a; source .env` 注入, 此处显式透传便于排查
         BP_UMAMI_WEBSITE_ID: process.env.BP_UMAMI_WEBSITE_ID || "",
         BP_UMAMI_SRC: process.env.BP_UMAMI_SRC || "",

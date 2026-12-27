@@ -1,0 +1,1 @@
+*/10 15-23 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-watchdog.lock timeout 900 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/post_close_watchdog.py --strict >> /var/log/bp-watchdog.log 2>&1

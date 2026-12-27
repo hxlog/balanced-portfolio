@@ -118,13 +118,13 @@ def fetch_qt_batch(
     return bars
 
 
-_KLINE_KEY = {"bfq": "day", "hfq": "hfqday", "qfq": "qfqday"}
+_KLINE_KEY = {"bfq": "day", "hfq": "hfqday"}
 
 
 def parse_kline_rows(
     payload: dict, symbol: str, adjust: str, *, source: str
 ) -> list[Bar]:
-    """解析 fqkline/hkfqkline 的 data[symbol][day|qfqday|hfqday]。"""
+    """解析 fqkline/hkfqkline 的 data[symbol][day|hfqday]。"""
     ensure_adjust(adjust)
     data_map = payload.get("data") or {}
     qt_symbol, market = split_market(symbol)

@@ -8,12 +8,16 @@
 
 from __future__ import annotations
 
-from datetime import date
-from typing import Iterable, Sequence
+import json
+import re
+from datetime import date, timedelta
+from typing import Any, Iterable, Sequence
 
 from bp_etl.adapters.base import Bar, NavRow
 from bp_etl.adapters.base import AdapterError
 from bp_etl.registry import DatasetSpec
+
+_BARE_CODE = re.compile(r"[0-9]{6}")
 
 _BAR_UPSERT: dict[str, str] = {
     "bp_stock_quote_daily": (
@@ -61,6 +65,11 @@ _COVERAGE_UPSERT = (
     " updated_at=now()"
 )
 
+_OBSERVATION_INSERT = (
+    "INSERT INTO bp_etl_observation (dataset, symbol, source, effective_date, payload)"
+    " VALUES (%s, %s, %s, %s, %s::jsonb)"
+)
+
 
 class WriterError(AdapterError):
     """写入/覆盖刷新失败。"""
@@ -85,13 +94,24 @@ def _prev_close(
         " ORDER BY trade_date DESC LIMIT 1"
     )
     with conn.cursor() as cur:
-        cur.execute(same_series_sql, (key, before, adjust, source))
-        row = cur.fetchone()
-        if row is not None and row[0] is not None:
-            return float(row[0])
-        # 同 source 无历史时退化为同 adjust（bfq 原始价跨源一致；hfq 仅在无同源历史时兜底）
-        cur.execute(same_adjust_sql, (key, before, adjust))
-        row = cur.fetchone()
+        if adjust == "bfq":
+            # bfq 原始价跨源一致（新浪/腾讯/东财原始价无复权差异）：优先同 adjust 全来源
+            # 最近收盘。港股 bfq 在新浪与腾讯源之间轮换，若按 source 查会把前收落到多年前
+            # 旧价（2026-12-24 实测 00810 等 112 只 pct_change 出现 +2542% 假涨幅）。
+            cur.execute(same_adjust_sql, (key, before, adjust))
+            row = cur.fetchone()
+            if row is not None and row[0] is not None:
+                return float(row[0])
+            cur.execute(same_series_sql, (key, before, adjust, source))
+            row = cur.fetchone()
+        else:
+            # hfq：各源复权基准不同 → 先同 source+adjust，无历史才退化同 adjust。
+            cur.execute(same_series_sql, (key, before, adjust, source))
+            row = cur.fetchone()
+            if row is not None and row[0] is not None:
+                return float(row[0])
+            cur.execute(same_adjust_sql, (key, before, adjust))
+            row = cur.fetchone()
     return float(row[0]) if row and row[0] is not None else None
 
 
@@ -166,35 +186,118 @@ def write_bars(conn, dataset: DatasetSpec, bars: Sequence[Bar]) -> int:
     return len(payload)
 
 
-def write_navs(conn, rows: Iterable[NavRow]) -> int:
-    payload = [(row.fund_code, row.trade_date, row.nav, row.acc_nav, row.source) for row in rows]
+def _observation_json(payload: dict[str, object]) -> str:
+    return json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    )
+
+
+def _fund_return_fields(row: NavRow) -> dict[str, object]:
+    return {
+        "growth_pct": row.growth_pct,
+        "distribution": row.distribution,
+        "nav": row.nav,
+        "acc_nav": row.acc_nav,
+    }
+
+
+def write_fund_returns(conn, rows: Iterable[NavRow]) -> int:
+    """把 em_lsjz 的增长率/分红拆分/单位与累计净值写入观测表（触发器负责去重）。"""
+    payload = []
+    for row in rows:
+        symbol = str(row.fund_code or "")
+        if row.source != "em_lsjz" or not _BARE_CODE.fullmatch(symbol):
+            continue
+        payload.append((
+            "fund_return", symbol, "em_lsjz", row.trade_date,
+            _observation_json(_fund_return_fields(row)),
+        ))
+    if not payload:
+        return 0
+    with conn.cursor() as cur:
+        cur.executemany(_OBSERVATION_INSERT, payload)
+    return len(payload)
+
+
+def write_money_yields(conn, rows: Iterable[Any]) -> int:
+    """货币基金万份收益/7日年化独立写入，绝不进入单位净值表。"""
+    payload = []
+    for row in rows:
+        symbol = str(getattr(row, "fund_code", "") or "")
+        effective = getattr(row, "effective_date", None)
+        source = str(getattr(row, "source", "em_lsjz") or "em_lsjz")
+        if not _BARE_CODE.fullmatch(symbol) or not isinstance(effective, date):
+            continue
+        body: dict[str, object] = {
+            "ten_thousand_yield": getattr(row, "ten_thousand_yield", None),
+            "seven_day_annualized_pct": getattr(row, "seven_day_annualized_pct", None),
+        }
+        if getattr(row, "supported", True) is False:
+            body["supported"] = False
+            body["reason"] = str(getattr(row, "reason", None) or "unsupported")
+        payload.append((
+            "fund_money_yield", symbol, source, effective, _observation_json(body),
+        ))
+    if not payload:
+        return 0
+    with conn.cursor() as cur:
+        cur.executemany(_OBSERVATION_INSERT, payload)
+    return len(payload)
+
+
+def write_navs(conn, rows: Iterable[NavRow], *, write_returns: bool = True) -> int:
+    materialized = list(rows)
+    payload = [
+        (row.fund_code, row.trade_date, row.nav, row.acc_nav, row.source)
+        for row in materialized
+    ]
     if not payload:
         return 0
     with conn.cursor() as cur:
         cur.executemany(_NAV_UPSERT, payload)
+    if write_returns:
+        write_fund_returns(conn, materialized)
     return len(payload)
 
 
+#: 覆盖率刷新只回看最近 N 天（配合超表 trade_date 分块裁剪）。
+#: 旧 SQL 对 2 万+ fund_code 做 `= ANY(%s)` 全表聚合：bp_fund_nav_daily 3,400 万行被
+#: 规划成整表扫描，单个 postgres backend 涨到 3.1GB 被 cgroup OOM kill（2026-12-27
+#: 18:41 事故，PG 崩溃恢复）。加 `trade_date >= 表内最新日 - N 天` 后只扫最新分块。
+COVERAGE_WINDOW_DAYS = 45
+
+
 def refresh_coverage(conn, dataset: DatasetSpec, codes: Sequence[str]) -> int:
-    """按受影响标的增量刷新 bp_asset_coverage（不删除其它 kind 行）。"""
+    """按受影响标的增量刷新 bp_asset_coverage（不删除其它 kind 行）。
+
+    `last_date` upsert 用 GREATEST（只进不退），因此只统计最近 COVERAGE_WINDOW_DAYS
+    天内的 max(trade_date) 足够：长期无新数据的标的保留旧 last_date 是对的。
+    """
     if not codes:
         return 0
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT max(trade_date) FROM {dataset.table}")
+        max_row = cur.fetchone()
+    table_max = max_row[0] if max_row else None
+    if table_max is None:
+        return 0
+    window_start = table_max - timedelta(days=COVERAGE_WINDOW_DAYS)
     if dataset.value_kind == "nav":
         sql = (
             "SELECT fund_code, '' AS adjust, max(trade_date) FROM bp_fund_nav_daily"
-            " WHERE fund_code = ANY(%s) GROUP BY fund_code"
+            " WHERE fund_code = ANY(%s) AND trade_date >= %s GROUP BY fund_code"
         )
         with conn.cursor() as cur:
-            cur.execute(sql, (list(codes),))
+            cur.execute(sql, (list(codes), window_start))
             rows = cur.fetchall()
         payload = [(dataset.coverage_kind, code, "", last) for code, _, last in rows]
     else:
         sql = (
             f"SELECT {dataset.key_column}, adjust, max(trade_date) FROM {dataset.table}"
-            f" WHERE {dataset.key_column} = ANY(%s) GROUP BY 1, 2"
+            f" WHERE {dataset.key_column} = ANY(%s) AND trade_date >= %s GROUP BY 1, 2"
         )
         with conn.cursor() as cur:
-            cur.execute(sql, (list(codes),))
+            cur.execute(sql, (list(codes), window_start))
             rows = cur.fetchall()
         payload = [(dataset.coverage_kind, code, adjust, last) for code, adjust, last in rows]
     payload = [row for row in payload if row[3] is not None]

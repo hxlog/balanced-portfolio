@@ -9,6 +9,7 @@ import {
   bpBasket,
   bpPortfolio,
 } from "@/lib/db/schema";
+import { trustedBasketResult } from "@/lib/bff/basket-trust";
 
 export const DEFAULT_RISK_FREE_RATE = 0.015;
 export const DEFAULT_REBALANCE_BAND = 0.05;
@@ -276,7 +277,14 @@ export async function queryDashboardSummary(
     .limit(50);
 
   const basketSummaries = baskets.map((b) => {
-    const lr = (b.latestResult ?? {}) as Record<string, unknown>;
+    // 与服务端列表接口同口径：只信任服务端生成（generated_by='server'/schema_version=1）
+    // 且 method/资产指纹对应当前定义的结果，防止被客户端伪造的 latest_result 进入公开摘要。
+    const trusted = trustedBasketResult(b.latestResult, {
+      method: b.method,
+      assets: b.assets,
+      params: b.params,
+    });
+    const lr = (trusted ?? {}) as Record<string, unknown>;
     const rawWeights = Array.isArray(lr.weights)
       ? (lr.weights as Array<{ symbol?: string; source?: string; weight?: number }>)
       : [];
@@ -301,8 +309,8 @@ export async function queryDashboardSummary(
       assets: b.assets,
       params: b.params,
       is_demo: b.isDemo,
-      as_of: (lr.as_of as string | undefined) ?? null,
-      metrics: lr.as_of
+      as_of: trusted ? ((lr.as_of as string | undefined) ?? null) : null,
+      metrics: trusted && lr.as_of
         ? {
             annualized_return: num(lr.annualized_return),
             annualized_vol: num(lr.annualized_vol),

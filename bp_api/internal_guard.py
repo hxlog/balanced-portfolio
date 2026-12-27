@@ -38,7 +38,14 @@ def verify_internal_secret(header_value: str | None) -> bool:
     return hmac.compare_digest(header_value.strip(), expected)
 
 
+# FastAPI 自带的文档/OpenAPI 端点不在 /api/ 前缀下，但在配置了内部密钥时同样要求携带
+# X-Internal-Secret（纵深防御：防止回环端口被探测时泄漏完整路由与 Schema）。
+_DOC_PATHS = ("/docs", "/redoc", "/openapi.json")
+
+
 def should_enforce(path: str, exempt_paths: Iterable[str] = EXEMPT_PATHS) -> bool:
+    if path in _DOC_PATHS or path.startswith("/docs/"):
+        return True
     if not path.startswith("/api/"):
         return False
     return path not in exempt_paths

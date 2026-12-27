@@ -2,7 +2,6 @@ import type { Metadata } from "next";
 import { Suspense } from "react";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
-import "katex/dist/katex.min.css";
 import { Providers } from "./providers";
 import { AuthProvider } from "@/lib/auth";
 import { Navbar } from "@/components/Navbar";
@@ -17,7 +16,7 @@ const geistMono = Geist_Mono({ subsets: ["latin"], variable: "--font-geist-mono"
 const SITE_URL = process.env.BP_SITE_URL || "https://xushilu.com";
 const SITE_NAME = "Balanced Portfolio";
 const SITE_DESC =
-  "面向机构与专业投资者的风险平价指数投资组合管理与回测平台，基于桥水达利欧四象限框架。";
+  "Balanced Portfolio 是开源的投资组合研究与回测工具：指数估值、组合构建、股指期货、场外衍生品定价、宏观与加密数据、方法论与 MCP 数据接入。";
 
 // umami 站点埋点: 仅生产环境且配置了 website-id 时启用(开发环境不调用)。
 //
@@ -35,20 +34,28 @@ const UMAMI_RECORDER_SRC =
 const IS_PROD = process.env.NODE_ENV === "production";
 const ENABLE_UMAMI = IS_PROD && UMAMI_WEBSITE_ID.length > 0;
 // 回放/热力图开关: 单独可控, 便于在不需要录屏时省掉 190KB 的 recorder bundle。
-const ENABLE_UMAMI_REPLAY = ENABLE_UMAMI && UMAMI_RECORDER_SRC.length > 0
-  && UMAMI_RECORDER_SRC !== UMAMI_SRC;
+const ENABLE_UMAMI_REPLAY =
+  ENABLE_UMAMI && UMAMI_RECORDER_SRC.length > 0 && UMAMI_RECORDER_SRC !== UMAMI_SRC;
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   title: {
-    default: `${SITE_NAME} | 风险平价组合管理与回测`,
+    default: `${SITE_NAME} | 风险平价与多资产研究`,
     template: `%s | ${SITE_NAME}`,
   },
   description: SITE_DESC,
   applicationName: SITE_NAME,
   keywords: [
-    "风险平价", "全天候组合", "达利欧四象限", "桥水", "投资组合", "回测", "Risk Parity", "ERC",
-    "资产配置", "量化", "Dalio", "All Weather",
+    "风险平价",
+    "资产配置",
+    "投资组合",
+    "回测",
+    "指数估值",
+    "股指期货",
+    "场外衍生品",
+    "宏观",
+    "加密货币",
+    "MCP",
   ],
   authors: [{ name: "Balanced Portfolio" }],
   creator: "Balanced Portfolio",
@@ -59,13 +66,13 @@ export const metadata: Metadata = {
     locale: "zh_CN",
     url: SITE_URL,
     siteName: SITE_NAME,
-    title: `${SITE_NAME} | 风险平价组合管理与回测`,
+    title: `${SITE_NAME} | 风险平价与多资产研究`,
     description: SITE_DESC,
     images: [{ url: "/opengraph-image", width: 1200, height: 630, alt: SITE_NAME }],
   },
   twitter: {
     card: "summary_large_image",
-    title: `${SITE_NAME} | 风险平价组合管理与回测`,
+    title: `${SITE_NAME} | 风险平价与多资产研究`,
     description: SITE_DESC,
     images: ["/opengraph-image"],
   },
@@ -100,7 +107,7 @@ const jsonLd = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="zh-CN" className={`${geistSans.variable} ${geistMono.variable}`} suppressHydrationWarning>
-      <body className="min-h-screen flex flex-col bg-background text-foreground font-sans antialiased selection:bg-cyan-100 dark:selection:bg-zinc-800">
+      <body className="min-h-screen flex flex-col bg-background text-foreground font-sans antialiased selection:bg-sky-100 selection:text-sky-950 dark:selection:bg-sky-900/60 dark:selection:text-sky-50">
         {ENABLE_UMAMI && (
           <Analytics
             websiteId={UMAMI_WEBSITE_ID}
@@ -127,7 +134,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <footer className="border-t border-border py-8 text-center text-sm text-muted-foreground mt-auto">
             <div className="container mx-auto max-w-[1600px] md:px-4 sm:px-6 flex flex-col items-center gap-3">
               <p className="leading-relaxed max-w-2xl">
-                Balanced Portfolio 是开源的风险平价组合管理与回测项目。本工具仅供研究，不构成投资建议。
+                Balanced Portfolio 是开源的投资组合研究与回测项目。所有内容仅供研究，不构成投资建议，也不代表未来收益。
               </p>
               <a
                 href="https://github.com/hxlog/balanced-portfolio"

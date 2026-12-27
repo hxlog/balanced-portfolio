@@ -11,7 +11,7 @@ export const metadata: Metadata = {
 
 export default function AdminDataHealthPage() {
   return (
-    <main className="mx-auto w-full max-w-[1600px] px-5 py-6">
+    <div className="mx-auto w-full max-w-[1600px] px-5 py-6">
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <Link
           href="/admin/assets"
@@ -23,9 +23,9 @@ export default function AdminDataHealthPage() {
       </div>
       <p className="mb-4 text-sm text-muted-foreground">
         四大数据集（A 股 / 港股 / 场内基金 / 场外基金）的当日就绪、无限追赶队列、源可用性与质量问题。
-        仅超级管理员可见；页面只读展示，重放操作会写审计日志并触发一次补拉波次。
+        资产管理员可查看；仅超级管理员可触发重放，重放会写审计日志并补拉一个波次。
       </p>
       <DataHealthPanel />
-    </main>
+    </div>
   );
 }

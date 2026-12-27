@@ -1,0 +1,1 @@
+5,25,45 15-20 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-clean-refresh.lock timeout 900 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/repair_quote_clean.py --apply >> /var/log/bp-clean-refresh.log 2>&1

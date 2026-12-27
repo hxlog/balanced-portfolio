@@ -24,6 +24,7 @@ import {
   DEFAULT_DESCRIPTION, ASSET_CATEGORY_OPTIONS, ASSET_CATEGORY_LABELS, ADJUST_LABEL,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { defaultRiskFreePctFromSettings } from "@/lib/basket-load";
 import {
   NO_DATA_LABEL, RANGE_TONE_CLASS, formatRangeCN, rangeTone,
 } from "@/lib/asset-range";
@@ -108,7 +109,9 @@ const FORM_DEFAULTS = {
   benchmarkKey: DEFAULT_BENCHMARK_KEY,
   band: 5,
   maxWeightPct: DEFAULT_MAX_WEIGHT_PCT,
-  riskFreePct: 0,
+  // 默认无风险利率 1.50%（与 bp_admin_settings.default_risk_free_rate 缺省一致）；
+  // 挂载后会读取 /api/bff/settings（超管可改）覆盖此回退值。
+  riskFreePct: 1.5,
   feePct: 0.015,
   slippagePct: 0.015,
   stampDutyPct: 0.05,
@@ -166,6 +169,8 @@ function BuilderInner({ initialAssets = [] }: { initialAssets?: Asset[] }) {
   const [assets, setAssets] = useState<Asset[]>(initialAssets);
   const [selected, setSelected] = useState<Selected>(emptySelection);
   const { isWhitelisted, ready } = useAuth();
+  /** 用户是否手动改过无风险利率；改过则不被 /api/bff/settings 返回值覆盖。 */
+  const riskFreeTouchedRef = useRef(false);
   const [portfolioName, setPortfolioName] = useState(FORM_DEFAULTS.portfolioName);
   const [portfolioDescription, setPortfolioDescription] = useState(FORM_DEFAULTS.portfolioDescription);
   const [method, setMethod] = useState(FORM_DEFAULTS.method);
@@ -190,6 +195,29 @@ function BuilderInner({ initialAssets = [] }: { initialAssets?: Asset[] }) {
   const [progressOpen, setProgressOpen] = useState(false);
   const [taskId, setTaskId] = useState<string | null>(null);
   const [resultPid, setResultPid] = useState<number | null>(null);
+
+  // 新建方案：默认无风险利率取公开设置 /api/bff/settings（bp_admin_settings，缺省 1.50%）；
+  // 编辑/复制模式由组合自身参数覆盖，不读取默认值。
+  useEffect(() => {
+    if (isEditMode || isCopyMode) return;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const res = await fetch("/api/bff/settings", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const payload: unknown = await res.json();
+        const pct = defaultRiskFreePctFromSettings(payload);
+        if (pct == null || controller.signal.aborted || riskFreeTouchedRef.current) return;
+        setRiskFreePct(pct);
+      } catch {
+        /* 读取失败保留 1.50% 回退值 */
+      }
+    })();
+    return () => controller.abort();
+  }, [isEditMode, isCopyMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -250,7 +278,8 @@ function BuilderInner({ initialAssets = [] }: { initialAssets?: Asset[] }) {
           setBenchmarkKey(FORM_DEFAULTS.benchmarkKey);
           setBand(FORM_DEFAULTS.band);
           setMaxWeightPct(FORM_DEFAULTS.maxWeightPct);
-          setRiskFreePct(FORM_DEFAULTS.riskFreePct);
+          // 不复位 riskFreePct：保持 useState 初值 / 已读取的 /api/bff/settings 默认值（管理员可配），
+          // 避免异步 getAssets 返回时把 settings 已应用的默认利率覆盖回硬编码值。
           setFeePct(FORM_DEFAULTS.feePct);
           setSlippagePct(FORM_DEFAULTS.slippagePct);
           setStampDutyPct(FORM_DEFAULTS.stampDutyPct);
@@ -815,7 +844,10 @@ function BuilderInner({ initialAssets = [] }: { initialAssets?: Asset[] }) {
                         type="number"
                         step="0.01"
                         value={riskFreePct}
-                        onChange={(e) => setRiskFreePct(Number(e.target.value))}
+                        onChange={(e) => {
+                          riskFreeTouchedRef.current = true;
+                          setRiskFreePct(Number(e.target.value));
+                        }}
                         className="w-full font-mono"
                       />
                       <span className="text-sm text-muted-foreground">%</span>
@@ -1001,8 +1033,8 @@ function AssetPicker({
     //        (b) **从未有过清洗数据**(last_clean_date 为空, 如无汇率标的的越南胡志明) ——
     //        这种标的 lag_trading_days 为 null 因而不带 is_lagging, 但它同样不可用, 必须沉底。
     //   第 2 层 币种 非 CNY —— 跨市场交易日历 + 汇率折算引入额外口径差异, 排在 CNY 之后。
-    //   第 3 层 复权 hfq 场内 ETF(后复权, 含分红再投) 优先; 其余(qfq ETF、指数、商品、债券等)在后
-    //        —— 只在「后复权 ETF」与「其他一切」之间分层, 不额外发明 qfq 高于指数的次序。
+    //   第 3 层 复权 hfq 场内 ETF(后复权, 含分红再投) 优先; 其余(指数、商品、债券等)在后
+    //        —— 只在「后复权 ETF」与「其他一切」之间分层, 不额外发明其它次序。
     // 用元组比较而非加权和: 加权和(fx=100 压过 lagging=10)会让「滞后的 CNY 标的」
     // 排在「新鲜的美元标的」之前, 与「滞后沉底」的字面要求相反(实测 14 处倒挂)。
     const rank = (a: Asset): [number, number, number] => [

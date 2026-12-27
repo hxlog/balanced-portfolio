@@ -1,5 +1,5 @@
 // /crypto 看板与首页 crypto section 共享的格式化与常量, 防两处分叉。
-// 逻辑与 web/app/crypto/CryptoClient.tsx 的 fmtPrice/fmtCorr/fmtTz 完全一致。
+// 逻辑与 web/app/crypto/CorrelationBoard.tsx 的 fmtPrice/fmtCorr/fmtTz 完全一致。
 
 import type { CryptoMeta } from "./api";
 
@@ -89,6 +89,6 @@ export const CRYPTO_PAIR_ORDER = [
   { key: "sp500", label: "标普500", headline: false },
 ] as const;
 
-/** 琥珀「数据待齐」徽章样式 (复用 CryptoClient.tsx 的口径)。 */
+/** 琥珀「数据待齐」徽章样式 (复用 CorrelationBoard.tsx 的口径)。 */
 export const AMBER_BADGE_CLASS =
   "text-amber-700/80 dark:text-amber-400/80 border-amber-500/30";

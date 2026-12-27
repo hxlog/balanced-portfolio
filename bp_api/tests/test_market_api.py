@@ -154,29 +154,14 @@ def test_market_last_requires_token(monkeypatch):
     assert resp.json()["error"]["code"] == "unauthorized"
 
 
-def test_market_last_supports_qfq(monkeypatch, last_client):
-    """三口径行情开放后，qfq 不再作为退市参数被拒绝。"""
-    @contextmanager
-    def _conn():
-        yield FakeConn()
-
-    captured: dict[str, str] = {}
-
-    def fake_fetch(conn, codes, adjust):
-        captured["adjust"] = adjust
-        return ([], [], [], None)
-
-    monkeypatch.setattr(market_last.db, "get_conn", _conn)
-    monkeypatch.setattr(market_last, "_fetch_latest", fake_fetch)
-    monkeypatch.setattr(market_last.quote_store, "latest_trade_date", lambda _conn: None)
+def test_market_last_rejects_unknown_adjust(last_client):
     resp = last_client.get(
         "/api/v1/market/last",
-        params={"codes": "601318", "adjust": "qfq"},
+        params={"codes": "601318", "adjust": "split"},
         headers={"Authorization": "Bearer x"},
     )
-    assert resp.status_code == 200
-    assert captured["adjust"] == "qfq"
-    assert resp.json()["meta"]["adjust"] == "qfq"
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "invalid_parameter"
 
 
 def test_market_last_missing_codes(last_client):

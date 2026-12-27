@@ -1,59 +1,87 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
+  applyNoStore,
   attachGitHubSessionCookie,
+  clearGitHubOAuthCookies,
   exchangeGitHubOAuthCode,
   fetchGitHubProfileAndEvents,
+  GITHUB_PKCE_COOKIE,
   GITHUB_STATE_COOKIE,
+  getGitHubOAuthConfig,
   resolveSiteOrigin,
   signGitHubSessionCookie,
   upsertGitHubUserRecord,
+  verifyOAuthPkceCookie,
   verifyOAuthState,
 } from "@/lib/auth-github";
 
-export async function GET(request: NextRequest) {
-  const sp = request.nextUrl.searchParams;
-  const code = sp.get("code");
-  const stateParam = sp.get("state");
-  const origin = resolveSiteOrigin(request);
+function errorRedirect(origin: string, code: string): NextResponse {
+  const url = new URL("/mcp", origin);
+  url.searchParams.set("oauth_error", code);
+  const res = NextResponse.redirect(url);
+  clearGitHubOAuthCookies(res);
+  return applyNoStore(res);
+}
 
-  const stateCheck = await verifyOAuthState(
-    request.cookies.get(GITHUB_STATE_COOKIE)?.value,
-    stateParam,
+export async function GET(request: NextRequest) {
+  const origin = resolveSiteOrigin(request);
+  const cfg = getGitHubOAuthConfig();
+  if (!cfg.configured) {
+    return errorRedirect(origin, "config_missing");
+  }
+
+  const params = request.nextUrl.searchParams;
+  const code = params.get("code");
+  const stateParam = params.get("state");
+  const stateCookie = request.cookies.get(GITHUB_STATE_COOKIE)?.value;
+  const pkceCookie = request.cookies.get(GITHUB_PKCE_COOKIE)?.value;
+
+  const stateCheck = await verifyOAuthState(stateCookie, stateParam);
+  if (!stateCheck.valid || !stateCheck.codeChallenge || !code) {
+    return errorRedirect(origin, "state_invalid");
+  }
+
+  const pkceCheck = await verifyOAuthPkceCookie(
+    pkceCookie,
+    stateParam ?? "",
+    stateCheck.codeChallenge,
   );
-  if (!stateCheck.valid || !code) {
-    const errUrl = new URL("/mcp", origin);
-    errUrl.searchParams.set("oauth_error", "state_invalid");
-    const res = NextResponse.redirect(errUrl);
-    res.cookies.delete(GITHUB_STATE_COOKIE);
-    return res;
+  if (!pkceCheck.valid || !pkceCheck.codeVerifier) {
+    return errorRedirect(origin, "state_invalid");
   }
 
   try {
     const redirectUri = `${origin}/api/auth/github/callback`;
-    const accessToken = await exchangeGitHubOAuthCode(code, redirectUri);
+    const accessToken = await exchangeGitHubOAuthCode(
+      code,
+      redirectUri,
+      pkceCheck.codeVerifier,
+    );
     const profile = await fetchGitHubProfileAndEvents(accessToken);
     await upsertGitHubUserRecord(profile);
+
+    if (profile.accountType && profile.accountType !== "User") {
+      return errorRedirect(origin, "account_type");
+    }
 
     const sessionCookie = await signGitHubSessionCookie(
       profile.githubId,
       profile.login,
     );
+
     const targetUrl = new URL(stateCheck.returnTo, origin);
+    if (targetUrl.origin !== origin) {
+      return errorRedirect(origin, "state_invalid");
+    }
     if (!profile.eligibility.eligible) {
       targetUrl.searchParams.set("eligible", "0");
     }
+
     const res = NextResponse.redirect(targetUrl);
-    res.cookies.delete(GITHUB_STATE_COOKIE);
+    clearGitHubOAuthCookies(res);
     attachGitHubSessionCookie(res, sessionCookie);
-    return res;
-  } catch (err) {
-    const errUrl = new URL("/mcp", origin);
-    errUrl.searchParams.set(
-      "oauth_error",
-      err instanceof Error ? err.message : "oauth_failed",
-    );
-    const res = NextResponse.redirect(errUrl);
-    res.cookies.delete(GITHUB_STATE_COOKIE);
-    return res;
+    return applyNoStore(res);
+  } catch {
+    return errorRedirect(origin, "oauth_failed");
   }
 }

@@ -16,13 +16,14 @@ class OtcPriceIn(BaseModel):
     # 通用
     product_type: str = Field(description="snowball/phoenix/airbag/barrier")
     direction: str = "buy"                    # buy / sell
-    engine: str = "mc"                        # mc / analytic / pde
+    engine: str = "mc"                        # mc / analytic / quad (pde 尚未实现)
     underlying_symbol: str
     underlying_source: str = "cn_index_em"
 
     start_date: date                          # 初始观察日
     maturity_date: date                       # 到期观察日
     valuation_date: Optional[date] = None     # 估值日(默认=初始观察日)
+    valuation_close_known: Optional[bool] = None  # 估值日当天收盘是否已确认(缺省自动推断)
 
     s0: float = Field(gt=0, description="初始观察日指数点位, 如 6000")
     spot: Optional[float] = Field(default=None, description="估值日点位(缺省由历史推断)")
@@ -77,6 +78,15 @@ class OtcPriceIn(BaseModel):
     def _ptype(cls, v: str) -> str:
         if v not in ("snowball", "phoenix", "airbag", "barrier"):
             raise ValueError(f"未知品种: {v}")
+        return v
+
+    @field_validator("engine")
+    @classmethod
+    def _engine_val(cls, v: str) -> str:
+        if v == "pde":
+            raise ValueError("PDE 引擎尚未实现，不能静默降级为蒙特卡洛；请选择 engine=mc/analytic/quad")
+        if v not in ("mc", "analytic", "quad", "pde"):
+            raise ValueError(f"未知定价引擎: {v}，可选 mc/analytic/quad")
         return v
 
     @field_validator("direction")

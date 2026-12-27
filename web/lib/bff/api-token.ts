@@ -13,7 +13,6 @@ import {
   checkRedisDailyQuota,
   checkSlidingWindowLimit,
   shanghaiDateString,
-  shanghaiMidnightResetEpochSec,
   type ConcurrencySlot,
   type RateLimitResult,
 } from "@/lib/rate-limit";
@@ -21,6 +20,20 @@ import {
 const PEPPER_FALLBACK_DOMAIN = "bp-api-token-pepper:v1:";
 const LIVE_TOKEN_RE = /^bp_live_[0-9a-f]{32}$/;
 const MCP_TOKEN_RE = /^bp_mcp_[0-9a-f]{32}$/;
+const MIN_GITHUB_AGE_DAYS = 90;
+const ELIGIBILITY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const ELIGIBILITY_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
+export type ApiTokenScheme = "live" | "mcp";
+export const MCP_REQUIRED_SCOPES = [
+  "quotes",
+  "valuation",
+  "percentile",
+] as const;
+
+export interface VerifyApiTokenOptions {
+  expectedScheme?: ApiTokenScheme;
+}
 
 export interface VerifiedApiToken {
   tokenId: string;
@@ -101,20 +114,38 @@ export function extractApiTokenFromRequest(request: NextRequest): string | null 
   return apiKey || null;
 }
 
-function safeEqualHex(a: string, b: string): boolean {
+function safeEqualHash(a: string, b: string): boolean {
   const ba = Buffer.from(a.trim(), "utf8");
   const bb = Buffer.from(b.trim(), "utf8");
-  if (ba.length !== bb.length || ba.length === 0) return false;
+  if (ba.length !== 64 || bb.length !== 64 || ba.length !== bb.length) {
+    return false;
+  }
   return timingSafeEqual(ba, bb);
 }
 
-export async function verifyApiToken(plain: string): Promise<{
+function toMillis(value: unknown): number | null {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === "string" || typeof value === "number") {
+    const ms = new Date(value).getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+export async function verifyApiToken(
+  plain: string,
+  options: VerifyApiTokenOptions = {},
+): Promise<{
   token: VerifiedApiToken | null;
   errorCode?: string;
   errorMessage?: string;
   status?: number;
 }> {
-  const parsed = parseTokenPrefix(plain);
+  const trimmed = typeof plain === "string" ? plain.trim() : "";
+  const parsed = parseTokenPrefix(trimmed);
   if (!parsed) {
     return {
       token: null,
@@ -123,8 +154,19 @@ export async function verifyApiToken(plain: string): Promise<{
       errorMessage: "API Token 格式无效或缺失",
     };
   }
+  if (options.expectedScheme && parsed.scheme !== options.expectedScheme) {
+    return {
+      token: null,
+      status: 403,
+      errorCode: "wrong_token_scheme",
+      errorMessage:
+        options.expectedScheme === "mcp"
+          ? "MCP 接口仅接受 GitHub OAuth 签发的 bp_mcp_ 令牌"
+          : "通用 API 仅接受 bp_live_ 令牌",
+    };
+  }
 
-  const candidateHash = hashApiToken(plain.trim());
+  const candidateHash = hashApiToken(trimmed);
   const rows = await db
     .select({
       tokenId: bpApiToken.tokenId,
@@ -139,10 +181,13 @@ export async function verifyApiToken(plain: string): Promise<{
     })
     .from(bpApiToken)
     .where(eq(bpApiToken.prefix, parsed.prefix))
-    .limit(1);
+    .limit(8);
 
-  const row = rows[0];
-  if (!row || !safeEqualHex(row.tokenHash, candidateHash)) {
+  let row: (typeof rows)[number] | null = null;
+  for (const candidate of rows) {
+    if (safeEqualHash(candidate.tokenHash, candidateHash)) row = candidate;
+  }
+  if (!row) {
     return {
       token: null,
       status: 401,
@@ -158,17 +203,25 @@ export async function verifyApiToken(plain: string): Promise<{
       errorMessage: "API Token 已被撤销",
     };
   }
-  if (row.expiresAt && row.expiresAt.getTime() <= Date.now()) {
-    return {
-      token: null,
-      status: 401,
-      errorCode: "token_expired",
-      errorMessage: "API Token 已过期",
-    };
+  const nowMs = Date.now();
+  if (row.expiresAt) {
+    const expiresMs = toMillis(row.expiresAt);
+    if (expiresMs === null || expiresMs <= nowMs) {
+      return {
+        token: null,
+        status: 401,
+        errorCode: "token_expired",
+        errorMessage: "API Token 已过期",
+      };
+    }
   }
 
   if (parsed.scheme === "mcp") {
-    if (!row.githubId) {
+    if (
+      !row.githubId ||
+      !Number.isSafeInteger(row.githubId) ||
+      row.githubId <= 0
+    ) {
       return {
         token: null,
         status: 403,
@@ -180,6 +233,10 @@ export async function verifyApiToken(plain: string): Promise<{
       .select({
         isEligible: bpGithubUser.isEligible,
         eligibilityReason: bpGithubUser.eligibilityReason,
+        githubCreatedAt: bpGithubUser.githubCreatedAt,
+        publicRepos: bpGithubUser.publicRepos,
+        recentPublicEvents: bpGithubUser.recentPublicEvents,
+        lastCheckedAt: bpGithubUser.lastCheckedAt,
       })
       .from(bpGithubUser)
       .where(eq(bpGithubUser.githubId, row.githubId))
@@ -190,9 +247,44 @@ export async function verifyApiToken(plain: string): Promise<{
         token: null,
         status: 403,
         errorCode: "github_ineligible",
-        errorMessage:
-          gh?.eligibilityReason ||
-          "GitHub 账号需注册满 90 天且具备公开活动记录方可使用 MCP/API",
+        errorMessage: gh?.eligibilityReason || "GitHub 账号不符合 MCP 接入条件",
+      };
+    }
+    const checkedMs = toMillis(gh.lastCheckedAt);
+    if (
+      checkedMs === null ||
+      nowMs - checkedMs > ELIGIBILITY_MAX_AGE_MS ||
+      checkedMs - nowMs > ELIGIBILITY_FUTURE_SKEW_MS
+    ) {
+      return {
+        token: null,
+        status: 403,
+        errorCode: "github_eligibility_stale",
+        errorMessage: "GitHub 资格校验已过期，请重新登录以刷新资格",
+      };
+    }
+    const createdMs = toMillis(gh.githubCreatedAt);
+    const ageDays =
+      createdMs === null
+        ? 0
+        : Math.floor(Math.max(0, nowMs - createdMs) / 86_400_000);
+    const hasActivity =
+      (gh.publicRepos ?? 0) >= 1 || (gh.recentPublicEvents ?? 0) >= 1;
+    if (ageDays < MIN_GITHUB_AGE_DAYS || !hasActivity) {
+      return {
+        token: null,
+        status: 403,
+        errorCode: "github_ineligible",
+        errorMessage: "GitHub 账号不符合 MCP 接入条件",
+      };
+    }
+    const scopes = Array.isArray(row.scopes) ? row.scopes : [];
+    if (MCP_REQUIRED_SCOPES.some((scope) => !scopes.includes(scope))) {
+      return {
+        token: null,
+        status: 403,
+        errorCode: "insufficient_scope",
+        errorMessage: "MCP Token 缺少必要权限",
       };
     }
   }
@@ -301,23 +393,42 @@ export async function authorizeApiV1Request(
       ok: false,
       status: 401,
       code: "unauthorized",
-      message: "API token 格式不正确（应为 Authorization: Bearer bp_live_... 或 bp_mcp_...）",
+      message: "API token 格式不正确（应为 Authorization: Bearer bp_live_...）",
       headers: { "WWW-Authenticate": "Bearer" },
     };
   }
 
-  const verified = await verifyApiToken(raw);
-  if (!verified.token) {
+  let verified: Awaited<ReturnType<typeof verifyApiToken>>;
+  try {
+    verified = await verifyApiToken(raw, { expectedScheme: "live" });
+  } catch {
     return {
       ok: false,
-      status: verified.status ?? 401,
+      status: 503,
+      code: "unavailable",
+      message: "认证服务暂不可用",
+    };
+  }
+  if (!verified.token) {
+    const status = verified.status ?? 401;
+    return {
+      ok: false,
+      status,
       code: verified.errorCode ?? "unauthorized",
       message: verified.errorMessage ?? "API token 无效",
-      headers: (verified.status ?? 401) === 401 ? { "WWW-Authenticate": "Bearer" } : undefined,
+      headers: status === 401 ? { "WWW-Authenticate": "Bearer" } : undefined,
     };
   }
 
   const token = verified.token;
+  if (token.scheme !== "live") {
+    return {
+      ok: false,
+      status: 403,
+      code: "forbidden",
+      message: "bp_mcp_ 令牌不能用于通用客户端 API",
+    };
+  }
   if (requiredScope && !token.scopes.includes(requiredScope)) {
     return {
       ok: false,
@@ -327,9 +438,8 @@ export async function authorizeApiV1Request(
     };
   }
 
-  const isMcp = token.scheme === "mcp";
-  const subjectKey = isMcp ? `gh:${token.githubId}` : `tok:${token.tokenId}`;
-  const rpm = isMcp ? 15 : Number(process.env.BP_API_RATE_LIMIT_RPM || 60);
+  const subjectKey = `tok:${token.tokenId}`;
+  const rpm = Number(process.env.BP_API_RATE_LIMIT_RPM || 60);
   const rl = await checkSlidingWindowLimit(`v1:${subjectKey}`, rpm, 60);
 
   if (!rl.allowed) {
@@ -347,7 +457,7 @@ export async function authorizeApiV1Request(
     };
   }
 
-  const maxConcurrent = isMcp ? 2 : 8;
+  const maxConcurrent = 8;
   const slot = await acquireConcurrencySlot(`v1:${subjectKey}`, maxConcurrent, 30);
   if (!slot.acquired) {
     return {
@@ -364,33 +474,11 @@ export async function authorizeApiV1Request(
     };
   }
 
-  let dailyRemaining: number | null = null;
-  if (isMcp) {
-    const quota = await consumeDailyQuotaAtomic(subjectKey, token.dailyQuota || 100);
-    if (!quota.allowed) {
-      await slot.release();
-      const resetSec = shanghaiMidnightResetEpochSec();
-      return {
-        ok: false,
-        status: 429,
-        code: "daily_quota_exceeded",
-        message: `已达到每日 ${token.dailyQuota || 100} 次调用限额（北京时间 00:00 重置）`,
-        headers: {
-          "X-RateLimit-Limit": String(token.dailyQuota || 100),
-          "X-RateLimit-Remaining": "0",
-          "X-RateLimit-Reset": String(resetSec),
-          "Retry-After": String(Math.max(1, resetSec - Math.floor(Date.now() / 1000))),
-        },
-      };
-    }
-    dailyRemaining = quota.remaining;
-  }
-
   return {
     ok: true,
     token,
     rateLimit: rl,
-    dailyRemaining,
+    dailyRemaining: null,
     slot,
   };
 }

@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "@/lib/db";
 import {
   bpFundMaster,
@@ -16,10 +16,9 @@ import {
   bpIndexValuationLatest,
   bpIndexValuationSeries,
   bpMarketValuationDaily,
-  bpMarketValuationIndex,
-  bpMviDaily,
   bpStockMaster,
 } from "@/lib/db/schema";
+import { queryPublishedMvi } from "@/lib/bff/published-mvi";
 
 export const VALID_WINDOWS = ["1y", "3y", "5y", "10y", "all"] as const;
 export type ValidWindow = (typeof VALID_WINDOWS)[number];
@@ -63,6 +62,61 @@ function pickWindowPct(
   if (!byWin || typeof byWin !== "object") return null;
   return num((byWin as Record<string, unknown>)[window]);
 }
+
+const TRACKING_EVIDENCE_VIEW = "ads.fund_tracking_latest";
+const KNOWN_METHODOLOGY_HOSTS = new Set([
+  "csindex.com.cn",
+  "www.csindex.com.cn",
+  "cnindex.com.cn",
+  "www.cnindex.com.cn",
+  "sse.com.cn",
+  "www.sse.com.cn",
+  "szse.cn",
+  "www.szse.cn",
+]);
+
+function intOrNull(v: unknown): number | null {
+  const n = num(v);
+  return n === null ? null : Math.trunc(n);
+}
+
+function cleanText(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const trimmed = v.trim();
+  return trimmed ? trimmed : null;
+}
+
+function safeMethodologyUrl(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const raw = v.trim();
+  if (!raw || /\s/.test(raw)) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  if (url.username || url.password) return null;
+  if (url.port && url.port !== "443") return null;
+  if (!KNOWN_METHODOLOGY_HOSTS.has(url.hostname.toLowerCase())) return null;
+  return raw;
+}
+
+type TrackingEvidenceRow = {
+  fund_code: string;
+  missing_status: string | null;
+  denominator_sample: number | string | null;
+  n_obs: number | string | null;
+  actual_start_date: string | null;
+  actual_end_date: string | null;
+  benchmark_basis: string | null;
+  tracking_error_1y: string | null;
+  info_ratio_1y: string | null;
+  fund_ann_vol_1y: string | null;
+  max_dd_1y: string | null;
+  ret_1y: string | null;
+};
 
 export async function resolveCanonicalIndexCode(rawCode: string): Promise<string> {
   const code = rawCode.trim();
@@ -120,7 +174,7 @@ export async function queryValuationSnapshot(windowInput?: string | null) {
       bpIndexQuoteHealth,
       eq(bpIndexQuoteHealth.symbol, bpIndexValuationLatest.indexCode),
     )
-    .where(eq(bpIndexMaster.isActive, true))
+    .where(and(eq(bpIndexMaster.isActive, true), eq(bpIndexMaster.status, "active")))
     .orderBy(bpIndexValuationLatest.indexCode);
 
   const overviewDateRows = await db
@@ -164,6 +218,8 @@ export async function queryValuationSnapshot(windowInput?: string | null) {
     pb_percentile: pickWindowPct(r.percentiles, "pb", window),
     dividend_percentile: pickWindowPct(r.percentiles, "dividend_yield_ttm", window),
     erp_percentile: pickWindowPct(r.percentiles, "erp", window),
+    pe_percentile_3y: pickWindowPct(r.percentiles, "pe_ttm", "3y"),
+    pb_percentile_3y: pickWindowPct(r.percentiles, "pb", "3y"),
     close_price: num(r.closePrice),
     change_pct: num(r.changePct),
     change_52w_pct: num(r.change52wPct),
@@ -230,6 +286,8 @@ export async function queryValuationDetail(
       incomeMethod: bpIndexMaster.incomeMethod,
       weightMethod: bpIndexMaster.weightMethod,
       intro: bpIndexMaster.intro,
+      methodologyUrl: sql<string | null>`to_jsonb(${bpIndexMaster}) ->> 'methodology_url'`,
+      methodologySummary: sql<string | null>`to_jsonb(${bpIndexMaster}) ->> 'methodology_summary'`,
       industry: bpIndexMaster.industry,
       isActive: bpIndexMaster.isActive,
       status: bpIndexMaster.status,
@@ -403,14 +461,14 @@ export async function queryValuationDetail(
         .limit(30)
     : [];
 
-  // Tracker funds (latest trade_date, top 30)
+  // Tracker funds (latest trade_date, top 30). Never serve TE/IR from legacy bp_fund_risk.
   const latestFundDateRows = await db
     .select({ maxTd: sql<string | null>`max(${bpIndexTrackerFund.tradeDate})` })
     .from(bpIndexTrackerFund)
     .where(eq(bpIndexTrackerFund.indexCode, code));
-  const latestFundTd = latestFundDateRows[0]?.maxTd ?? null;
+  const latestFundTd = isoDate(latestFundDateRows[0]?.maxTd ?? null);
 
-  const trackerFunds = latestFundTd
+  const trackerFundRows = latestFundTd
     ? await db
         .select({
           fundCode: bpIndexTrackerFund.fundCode,
@@ -419,20 +477,13 @@ export async function queryValuationDetail(
           manager: bpFundMaster.manager,
           aum: bpIndexTrackerFund.aum,
           fundScale: bpFundMaster.fundScale,
-          trackingError1y: bpFundRisk.trackingError1y,
-          infoRatio1y: bpFundRisk.infoRatio1y,
-          annVol1y: bpFundRisk.annVol1y,
-          maxDd1y: bpFundRisk.maxDd1y,
-          ret1y: bpFundRisk.ret1y,
+          benchmark: bpFundMaster.benchmark,
+          fundScaleAsOf: sql<string | null>`to_jsonb(${bpFundMaster}) ->> 'fund_scale_as_of'`,
         })
         .from(bpIndexTrackerFund)
         .leftJoin(
           bpFundMaster,
           eq(bpFundMaster.fundCode, bpIndexTrackerFund.fundCode),
-        )
-        .leftJoin(
-          bpFundRisk,
-          eq(bpFundRisk.fundCode, bpIndexTrackerFund.fundCode),
         )
         .where(
           and(
@@ -440,9 +491,86 @@ export async function queryValuationDetail(
             eq(bpIndexTrackerFund.tradeDate, latestFundTd),
           ),
         )
-        .orderBy(desc(bpIndexTrackerFund.aum))
+        .orderBy(sql`${bpIndexTrackerFund.aum} DESC NULLS LAST`, bpIndexTrackerFund.fundCode)
         .limit(30)
     : [];
+
+  const trackingEvidenceByFund = new Map<string, TrackingEvidenceRow>();
+  if (trackerFundRows.length > 0 && latestFundTd) {
+    const trackingViewRows = await db.execute<{ reg: string | null }>(sql`
+      SELECT to_regclass(${TRACKING_EVIDENCE_VIEW})::text AS reg
+    `);
+    if (trackingViewRows.rows?.[0]?.reg) {
+      try {
+        const evidenceRows = await db.execute<TrackingEvidenceRow>(sql`
+          SELECT DISTINCT ON (ft.fund_code)
+                 ft.fund_code,
+                 ft.missing_status,
+                 ft.denominator_sample,
+                 ft.n_obs,
+                 ft.actual_start_date::text AS actual_start_date,
+                 ft.actual_end_date::text AS actual_end_date,
+                 ft.benchmark_basis,
+                 ft.tracking_error_1y::text AS tracking_error_1y,
+                 ft.info_ratio_1y::text AS info_ratio_1y,
+                 ft.fund_ann_vol_1y::text AS fund_ann_vol_1y,
+                 ft.max_dd_1y::text AS max_dd_1y,
+                 ft.ret_1y::text AS ret_1y
+          FROM ads.fund_tracking_latest AS ft
+          JOIN bp_index_tracker_fund AS tf
+            ON tf.fund_code = ft.fund_code
+           AND tf.index_code = ft.benchmark_code
+          WHERE tf.index_code = ${code}::text
+            AND tf.trade_date = ${latestFundTd}::date
+            AND ft.benchmark_code = ${code}::text
+            AND ft.missing_status = 'ok'
+          ORDER BY ft.fund_code, ft.as_of_date DESC, ft.risk_updated_at DESC NULLS LAST
+          LIMIT 30
+        `);
+        for (const row of evidenceRows.rows ?? []) {
+          if (!trackingEvidenceByFund.has(row.fund_code)) {
+            trackingEvidenceByFund.set(row.fund_code, row);
+          }
+        }
+      } catch (error) {
+        const errCode = (error as { code?: string } | null)?.code;
+        if (errCode !== "42P01" && errCode !== "42703") throw error;
+      }
+    }
+  }
+
+  const seenTrackerFunds = new Set<string>();
+  const tracker_funds = trackerFundRows
+    .filter((f) => {
+      if (seenTrackerFunds.has(f.fundCode)) return false;
+      seenTrackerFunds.add(f.fundCode);
+      return true;
+    })
+    .map((f) => {
+      const ev = trackingEvidenceByFund.get(f.fundCode) ?? null;
+      return {
+        fund_code: f.fundCode,
+        name: f.name,
+        company_name: f.companyName,
+        manager: f.manager,
+        benchmark: f.benchmark ?? null,
+        fund_scale_as_of: isoDate(f.fundScaleAsOf),
+        aum: num(f.aum),
+        fund_scale: num(f.fundScale),
+        tracking_error_1y: ev ? num(ev.tracking_error_1y) : null,
+        info_ratio_1y: ev ? num(ev.info_ratio_1y) : null,
+        ann_vol_1y: ev ? num(ev.fund_ann_vol_1y) : null,
+        max_dd_1y: ev ? num(ev.max_dd_1y) : null,
+        ret_1y: ev ? num(ev.ret_1y) : null,
+        tracking_status: ev ? ev.missing_status : null,
+        tracking_samples: ev
+          ? intOrNull(ev.denominator_sample ?? ev.n_obs)
+          : null,
+        tracking_start: ev ? isoDate(ev.actual_start_date) : null,
+        tracking_end: ev ? isoDate(ev.actual_end_date) : null,
+        benchmark_basis: ev ? ev.benchmark_basis : null,
+      };
+    });
 
   const statsList = Array.from(pctMap.values()).map((p) => ({
     metric: p.metric,
@@ -475,6 +603,8 @@ export async function queryValuationDetail(
       income_method: master.incomeMethod,
       weight_method: master.weightMethod,
       intro: master.intro,
+      methodology_url: safeMethodologyUrl(master.methodologyUrl),
+      methodology_summary: cleanText(master.methodologySummary),
       industry: master.industry,
       status: master.status,
       trade_date: isoDate(latestVal?.tradeDate),
@@ -519,179 +649,16 @@ export async function queryValuationDetail(
       rank: c.rank,
       effective_date: isoDate(c.effectiveDate),
     })),
-    tracker_funds: trackerFunds.map((f) => ({
-      fund_code: f.fundCode,
-      name: f.name,
-      company_name: f.companyName,
-      manager: f.manager,
-      aum: num(f.aum),
-      fund_scale: num(f.fundScale),
-      tracking_error_1y: num(f.trackingError1y),
-      info_ratio_1y: num(f.infoRatio1y),
-      ann_vol_1y: num(f.annVol1y),
-      max_dd_1y: num(f.maxDd1y),
-      ret_1y: num(f.ret1y),
-    })),
+    tracker_funds,
     metric,
     window,
   };
 }
 
-const MVI_OVERLAY_CODES = ["000300", "000510", "000016", "000985"] as const;
-
 export async function queryValuationMvi(
   rangeInput?: string | null,
   overlayIndex?: string | null,
 ) {
-  const range: ValidWindow = VALID_WINDOWS.includes(rangeInput as ValidWindow)
-    ? (rangeInput as ValidWindow)
-    : "5y";
-
-  const yearsMap: Record<ValidWindow, number | null> = {
-    "1y": 1,
-    "3y": 3,
-    "5y": 5,
-    "10y": 10,
-    all: null,
-  };
-  const years = yearsMap[range];
-
-  // Primary source: daily bp_mvi_daily (0=极度低估/left, 100=极度高估/right)
-  const latestDailyRows = await db
-    .select()
-    .from(bpMviDaily)
-    .orderBy(desc(bpMviDaily.tradeDate))
-    .limit(1);
-
-  let latest: Record<string, unknown> | null = null;
-  let history: Array<{
-    trade_date: string;
-    mvi: number | null;
-    valuation_score: number | null;
-    risk_score: number | null;
-  }> = [];
-
-  if (latestDailyRows[0]) {
-    const row = latestDailyRows[0];
-    const latestStr = isoDate(row.tradeDate)!;
-    const cutoff = years !== null ? shiftYearsIso(latestStr, years) : null;
-
-    const histRows = await db
-      .select({
-        tradeDate: bpMviDaily.tradeDate,
-        mvi: bpMviDaily.mvi,
-        valuationScore: bpMviDaily.valuationScore,
-        riskScore: bpMviDaily.riskScore,
-      })
-      .from(bpMviDaily)
-      .where(cutoff ? gte(bpMviDaily.tradeDate, cutoff) : undefined)
-      .orderBy(bpMviDaily.tradeDate);
-
-    latest = {
-      trade_date: latestStr,
-      mvi: num(row.mvi),
-      valuation_score: num(row.valuationScore),
-      risk_score: num(row.riskScore),
-      regime: row.regime,
-      factors: row.factors,
-      weights: row.weights,
-      ic_val_1y: num(row.icVal1y),
-      ic_risk_1y: num(row.icRisk1y),
-      ic_mvi_1y: num(row.icMvi1y),
-      icir_1y: num(row.icir1y),
-      lookback_days: row.lookbackDays,
-      method_version: row.methodVersion,
-    };
-    history = histRows.map((h) => ({
-      trade_date: isoDate(h.tradeDate)!,
-      mvi: num(h.mvi),
-      valuation_score: num(h.valuationScore),
-      risk_score: num(h.riskScore),
-    }));
-  } else {
-    // Graceful transition fallback to legacy weekly table
-    const legacyLatestRows = await db
-      .select()
-      .from(bpMarketValuationIndex)
-      .orderBy(desc(bpMarketValuationIndex.asOf))
-      .limit(1);
-    const legacyLatest = legacyLatestRows[0];
-    if (legacyLatest) {
-      const latestStr = isoDate(legacyLatest.asOf)!;
-      const cutoff = years !== null ? shiftYearsIso(latestStr, years) : null;
-      const histRows = await db
-        .select({
-          asOf: bpMarketValuationIndex.asOf,
-          mvi: bpMarketValuationIndex.mvi,
-          riskScore: bpMarketValuationIndex.riskScore,
-        })
-        .from(bpMarketValuationIndex)
-        .where(cutoff ? gte(bpMarketValuationIndex.asOf, cutoff) : undefined)
-        .orderBy(bpMarketValuationIndex.asOf);
-      latest = {
-        trade_date: latestStr,
-        mvi: num(legacyLatest.mvi),
-        valuation_score:
-          legacyLatest.cheapScore != null
-            ? Number((100 - Number(legacyLatest.cheapScore)).toFixed(2))
-            : null,
-        risk_score: num(legacyLatest.riskScore),
-        regime: legacyLatest.zone,
-        factors: legacyLatest.factors,
-        weights: legacyLatest.weights,
-        ic_val_1y: null,
-        ic_risk_1y: null,
-        ic_mvi_1y: null,
-        icir_1y: null,
-        lookback_days: null,
-        method_version: "legacy_weekly",
-      };
-      history = histRows.map((h) => ({
-        trade_date: isoDate(h.asOf)!,
-        mvi: num(h.mvi),
-        valuation_score: null,
-        risk_score: num(h.riskScore),
-      }));
-    }
-  }
-
-  let overlay: {
-    index_code: string;
-    series: Array<{ trade_date: string; close: number | null }>;
-  } | null = null;
-
-  if (overlayIndex && MVI_OVERLAY_CODES.includes(overlayIndex as typeof MVI_OVERLAY_CODES[number])) {
-    const startCutoff =
-      history.length > 0 ? history[0]!.trade_date : "2018-01-01";
-    const priceRes = await db.execute<{ trade_date: string; close: string }>(sql`
-      SELECT DISTINCT ON (trade_date) trade_date, close
-      FROM bp_index_quote_daily
-      WHERE symbol = ${overlayIndex}
-        AND adjust = 'bfq'
-        AND close IS NOT NULL
-        AND trade_date >= ${startCutoff}::date
-      ORDER BY trade_date ASC,
-        CASE source
-          WHEN 'csindex_perf' THEN 0
-          WHEN 'cni_index' THEN 1
-          WHEN 'cn_index_em' THEN 2
-          ELSE 9
-        END
-    `);
-    overlay = {
-      index_code: overlayIndex,
-      series: (priceRes.rows ?? []).map((r) => ({
-        trade_date: isoDate(r.trade_date)!,
-        close: num(r.close),
-      })),
-    };
-  }
-
-  return {
-    latest,
-    history,
-    overlay,
-    range,
-    as_of: (latest?.trade_date as string | undefined) ?? null,
-  };
+  // BFF/MCP/首页共用同一个发布视图查询；未过检验或视图缺失时返回空。
+  return await queryPublishedMvi(rangeInput, overlayIndex);
 }

@@ -199,7 +199,7 @@ export interface MarketValuationCard {
 /**
  * 详情页所需的完整估值快照。
  *
- * 首页不消费该类型；先落类型是为了后续 `/valuation/[code]` 与 API 映射共用同一契约，
+ * 首页不消费该类型；先落类型是为了后续 `/index-valuation/[code]` 与 API 映射共用同一契约，
  * 避免详情页再定义一套字段。各 `*_stats` 为对应指标在默认窗口（近 5 年）的统计。
  */
 export interface ValuationDetail {
@@ -252,17 +252,60 @@ export interface MviPoint {
   method_version?: string;
 }
 
+export interface MviStabilityBlock {
+  blocks?: number | null;
+  mvi_mean_ic?: number | null;
+  valuation_mean_ic?: number | null;
+  risk_mean_ic?: number | null;
+  risk_mdd_mean_ic?: number | null;
+}
+
+/** 发布门禁 8 个核心键 + v2 研究证据字段（可空；旧记录没有这些键）。 */
+export interface MviValidation {
+  passed: true;
+  method_version: string;
+  benchmark: string;
+  horizon_days: number;
+  rank_ic: number;
+  icir: number;
+  n: number;
+  as_of: string;
+  mvi_rank_ic?: number | null;
+  val_rank_ic?: number | null;
+  risk_rank_ic?: number | null;
+  risk_mdd_rank_ic?: number | null;
+  mvi_icir?: number | null;
+  val_icir?: number | null;
+  risk_icir?: number | null;
+  mvi_t_stat?: number | null;
+  p_value?: number | null;
+  blocks?: number | null;
+  block_sign_consistency?: number | null;
+  pit_basis?: string | null;
+  pit_complete?: boolean | null;
+  lookahead_free?: boolean | null;
+  retrospective?: boolean | null;
+  label_source?: string | null;
+  legacy_weekly_labels_used?: boolean | null;
+  stability?: {
+    early?: MviStabilityBlock | null;
+    recent?: MviStabilityBlock | null;
+    split_year?: number | null;
+  } | null;
+  weights?: {
+    mvi_valuation_weight?: number | null;
+    mvi_risk_weight?: number | null;
+    valuation_metric?: string | null;
+    valuation_source?: string | null;
+    valuation_window?: number | null;
+    ma_window?: number | null;
+    ret_days?: number | null;
+    risk_window?: number | null;
+  } | null;
+}
+
 export interface MviInfo {
   latest: MviLatest;
   history: MviPoint[];
-  validation: {
-    passed: true;
-    method_version: string;
-    benchmark: string;
-    horizon_days: number;
-    rank_ic: number;
-    icir: number;
-    n: number;
-    as_of: string;
-  };
+  validation: MviValidation;
 }

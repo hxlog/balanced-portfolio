@@ -1,0 +1,1 @@
+40 21 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-bp-risk-free.lock timeout 1800 nice -n 12 .venv/bin/python -m bp_ingest.risk_free --days 30 >> /var/log/bp-risk-free.log 2>&1

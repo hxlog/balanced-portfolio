@@ -147,11 +147,11 @@ def test_comma_separated_codes_are_passed_through(
     transport = _Transport(_resp(200, _envelope([])))
     monkeypatch.setattr(client_mod, "_http_get", transport)
 
-    Client("tok").daily("000300,600036", adjust="qfq")
+    Client("tok").daily("000300,600036", adjust="hfq")
 
     assert transport.calls[0]["params"] == {
         "codes": "000300,600036",
-        "adjust": "qfq",
+        "adjust": "hfq",
     }
 
 

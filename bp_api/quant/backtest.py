@@ -56,12 +56,44 @@ class BacktestResult:
     # 逐日交易成本(占NAV比例, 建仓日及再平衡日>0, 其余为0), 供绩效归因拆解。
     daily_costs: pd.Series = field(default_factory=lambda: pd.Series(dtype="float64"))
     buy_hold_nav: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
+    # 逐日资产收益(进入当日口径; 建仓首日无收益记 0), 供压力归因复用。
+    daily_returns: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 @dataclass
 class BenchmarkPortfolio:
     prices: pd.DataFrame
     weights: np.ndarray
+
+
+DEFAULT_REBALANCE_BAND = 0.05
+_REBALANCE_BAND_EPSILON = 1e-12
+
+
+def rebalance_triggered(
+    actual, target, band: float = DEFAULT_REBALANCE_BAND,
+) -> bool:
+    """Return True iff max |actual-target| is strictly above band.
+
+    Absorbs binary floating-point roundoff (e.g. 0.55 - 0.50) and fails safe
+    to False on non-finite, mismatched, or empty inputs.
+    """
+    try:
+        a = np.asarray(actual, dtype=float)
+        t = np.asarray(target, dtype=float)
+        limit = float(band)
+    except (TypeError, ValueError):
+        return False
+    if (
+        a.shape != t.shape
+        or a.size == 0
+        or not np.isfinite(a).all()
+        or not np.isfinite(t).all()
+        or not np.isfinite(limit)
+    ):
+        return False
+    drift = float(np.max(np.abs(a - t)))
+    return drift > limit + _REBALANCE_BAND_EPSILON
 
 
 def trade_cost(
@@ -148,7 +180,7 @@ def run_backtest(
     lookback: int = 156,
     min_window: int = 60,
     max_weight: Optional[float] = None,
-    rebalance_band: float = 0.05,
+    rebalance_band: float = DEFAULT_REBALANCE_BAND,
     risk_free: float = 0.015,
     fee_rate: float = 0.0,
     slippage_rate: float = 0.0,
@@ -297,7 +329,9 @@ def run_backtest(
         dev_s = (w_actual - target).abs()
         dev = float(dev_s.max())
         cost_of_day = 0.0
-        if dev > rebalance_band and can_rebalance(w_actual.values, target.values, real_mask[k]):
+        if rebalance_triggered(w_actual.values, target.values, rebalance_band) and can_rebalance(
+            w_actual.values, target.values, real_mask[k]
+        ):
             prev = w_actual.copy()
             delta = target - prev
             _, cost = trade_cost(delta.values, inception_cost, stamp_rate)
@@ -341,6 +375,13 @@ def run_backtest(
     # 逐日成本序列(建仓日 + 后续每个交易日)
     cost_dates = price_dates[k0:len(price_dates)]
     daily_costs = pd.Series(cost_list[:len(cost_dates)], index=cost_dates, dtype="float64")
+    daily_returns = (
+        returns_df.reindex(nav_df.index)
+        .replace([np.inf, -np.inf], np.nan)
+        .fillna(0.0)
+    )
+    if not daily_returns.empty:
+        daily_returns.iloc[0] = 0.0
 
     last_avail = available_assets(len(price_dates) - 1)
     if len(last_avail) >= 2:
@@ -375,6 +416,7 @@ def run_backtest(
         daily_weights=daily_weights,
         daily_costs=daily_costs,
         buy_hold_nav=buy_hold_curve(prices_aligned.iloc[k0:], target0, inception_cost),
+        daily_returns=daily_returns,
     )
 
 

@@ -334,7 +334,7 @@ def _list_targets(
     conn: psycopg.Connection, symbols: Optional[list[str]]
 ) -> list[tuple[str, str]]:
     # 清洗只保留每个资产的**回测主口径**(bp_index_config.adjust)；
-    # 多口径原始数据(股票 bfq/qfq/hfq)只服务展示，不进清洗面板。
+    # 多口径原始数据(股票 bfq/hfq)只服务展示，不进清洗面板。
     # 统一 ETL 资产（managed_by='bp_etl'）走 v3 原始表，但清洗目标同一套。
     targets: list[tuple[str, str, str]] = []
     params: list = []
@@ -480,6 +480,22 @@ def needs_conversion(conn: psycopg.Connection, symbol: str, source: str) -> bool
     return _load_currency(conn, symbol, source) != "CNY"
 
 
+def _clamp_ohlc(
+    close: float, open_: Optional[float], high: Optional[float], low: Optional[float]
+) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    """把 OHLC 夹到与 close 一致（high>=max(open,close)、low<=min(open,close)）。
+
+    原始源偶发只回 close（OHLC 空）或 close 略越界，清洗时 OHLC 缺口线性插值后
+    可能与真实 close 自相矛盾（2026-12-27 审计：000300/000852/000905 等 7 行
+    high<close / low>close）。close 不变（回测只读 close）。
+    """
+    if high is not None:
+        high = max(high, close, open_ if open_ is not None else close)
+    if low is not None:
+        low = min(low, close, open_ if open_ is not None else close)
+    return open_, high, low
+
+
 def clean_one(
     conn: psycopg.Connection,
     symbol: str,
@@ -577,16 +593,21 @@ def clean_one(
             continue
         v = volume.loc[d]
         r = ret.loc[d]
+        cf = float(c)
+        of = None if pd.isna(open_.loc[d]) else float(open_.loc[d])
+        hf = None if pd.isna(high.loc[d]) else float(high.loc[d])
+        lf = None if pd.isna(low.loc[d]) else float(low.loc[d])
+        of, hf, lf = _clamp_ohlc(cf, of, hf, lf)
         payload.append(
             {
                 "trade_date": d,
                 "symbol": symbol,
                 "source": source,
                 "adjust": adjust,
-                "close": float(c),
-                "open": None if pd.isna(open_.loc[d]) else float(open_.loc[d]),
-                "high": None if pd.isna(high.loc[d]) else float(high.loc[d]),
-                "low": None if pd.isna(low.loc[d]) else float(low.loc[d]),
+                "close": cf,
+                "open": of,
+                "high": hf,
+                "low": lf,
                 "volume": None if pd.isna(v) else int(v),
                 "ret": None if pd.isna(r) else float(r),
                 # CNY 资产恒 1; 外币资产记当日折算汇率(无汇率日不产出行);

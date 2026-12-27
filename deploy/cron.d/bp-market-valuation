@@ -1,0 +1,1 @@
+20 21 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-bp-market-valuation.lock timeout 1800 nice -n 12 .venv/bin/python -m bp_ingest.market_valuation >> /var/log/bp-market-valuation.log 2>&1

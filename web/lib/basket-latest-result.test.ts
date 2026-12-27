@@ -400,6 +400,128 @@ describe("latest_result 参数绑定", () => {
     expect(paramsMatch(stored, { ...base, end: null })).toBe(false);
   });
 
+  it("风险预算 roundtrip：写入 params、解析并与当前快照匹配（含显式 0）", () => {
+    const budget: Record<string, number> = {
+      "600519@etl_a_stock": 0.7,
+      "000300@cn_index_em": 0,
+    };
+    const latest = latestResultFromBacktest(
+      backtest({ method: "risk_budget" }),
+      { ...CONTEXT, risk_budget: budget },
+      "2026-11-27T12:00:00Z",
+    );
+    expect((latest.params as Record<string, unknown>).risk_budget).toEqual(budget);
+    const stored = latestResultParams(latest);
+    expect(stored?.risk_budget).toEqual(budget);
+    const snapshot = paramsSnapshotFromInput({
+      lookback_days: 156,
+      rebalance_band: 0.05,
+      risk_free: 0.02,
+      method: "risk_budget",
+      assets: [
+        { symbol: "600519", source: "etl_a_stock" },
+        { symbol: "000300", source: "cn_index_em" },
+      ],
+      risk_budget: budget,
+    });
+    expect(snapshot.risk_budget).toEqual(budget);
+    expect(latestResultParamsMatch(latest, snapshot)).toBe(true);
+    // 后端 JSONB 可能以字符串保存预算数值，解析后仍按同一预算比对。
+    expect(
+      latestResultParams({
+        params: {
+          ...(latest.params as Record<string, unknown>),
+          risk_budget: {
+            "600519@etl_a_stock": "0.7",
+            "000300@cn_index_em": "0",
+          },
+        },
+      })?.risk_budget,
+    ).toEqual(budget);
+  });
+
+  it("风险预算数值/键变化或缺失均判为过期", () => {
+    const budget: Record<string, number> = {
+      "600519@etl_a_stock": 0.7,
+      "000300@cn_index_em": 0.3,
+    };
+    const latest = latestResultFromBacktest(
+      backtest({ method: "risk_budget" }),
+      { ...CONTEXT, risk_budget: budget },
+    );
+    const stored = latestResultParams(latest);
+    expect(stored).not.toBeNull();
+    if (!stored) return;
+    const base: BasketParamsSnapshot = {
+      ...CURRENT,
+      method: "risk_budget",
+      risk_budget: budget,
+    };
+    expect(paramsMatch(stored, base)).toBe(true);
+    expect(
+      paramsMatch(stored, {
+        ...base,
+        risk_budget: {
+          "600519@etl_a_stock": 0.6,
+          "000300@cn_index_em": 0.4,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      paramsMatch(stored, {
+        ...base,
+        risk_budget: { "600519@etl_a_stock": 0.7 },
+      }),
+    ).toBe(false);
+    expect(
+      paramsMatch(stored, {
+        ...base,
+        risk_budget: {
+          "600519@etl_a_stock": 0.7,
+          "000300@cn_index_em": 0.3,
+          "EXTRA@source": 0.1,
+        },
+      }),
+    ).toBe(false);
+    const baseWithoutBudget: BasketParamsSnapshot = {
+      ...CURRENT,
+      method: "risk_budget",
+    };
+    expect(paramsMatch(stored, baseWithoutBudget)).toBe(false);
+    expect(latestResultParamsMatch(latest, baseWithoutBudget)).toBe(false);
+  });
+
+  it("日期与回看窗口回归：ISO 归一化、同日匹配、改动或清空失效", () => {
+    const latest = latestResultFromBacktest(
+      backtest(),
+      { ...CONTEXT, start: "2023-01-03", end: "2023-01-05" },
+      "2026-11-27T12:00:00Z",
+    );
+    const stored = latestResultParams({
+      ...latest,
+      params: {
+        ...(latest.params as Record<string, unknown>),
+        start: "2023-01-03T00:00:00Z",
+        end: "2023-01-05T15:30:00.000Z",
+      },
+    });
+    expect(stored).not.toBeNull();
+    if (!stored) return;
+    expect(stored.start).toBe("2023-01-03");
+    expect(stored.end).toBe("2023-01-05");
+    const base: BasketParamsSnapshot = {
+      ...CURRENT,
+      lookback_days: 155.6,
+      start: "2023-01-03",
+      end: "2023-01-05",
+    };
+    expect(paramsMatch(stored, base)).toBe(true);
+    expect(paramsMatch(stored, { ...base, lookback_days: 157 })).toBe(false);
+    expect(paramsMatch(stored, { ...base, start: "2023-01-04" })).toBe(false);
+    expect(paramsMatch(stored, { ...base, start: null })).toBe(false);
+    expect(paramsMatch(stored, { ...base, end: null })).toBe(false);
+  });
+
   it("后端只补数值参数（无日期）时不与表单默认区间误报", () => {
     const stored = latestResultParams({
       params: { lookback_days: 156, rebalance_band: 0.05, risk_free: 0 },

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { revalidateTag } from "next/cache";
+import { secureCompare } from "@/lib/bff/secure-compare";
 
 /**
  * 失效 /crypto 的 SSR 缓存 (cacheTag "crypto", cacheLife "hours")。
@@ -20,7 +21,7 @@ export async function POST(request: NextRequest) {
     );
   }
   const token = request.headers.get("x-internal-token");
-  if (token !== expected) {
+  if (!secureCompare(token, expected)) {
     return NextResponse.json({ detail: "令牌无效" }, { status: 401 });
   }
   // 第二参数 "hours" 须与 getCachedCryptoCorrelation 的 cacheLife("hours") 一致, 否则失效不到该缓存。

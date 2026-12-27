@@ -59,6 +59,8 @@ export interface LatestResultContext {
   risk_free: number;
   start?: string | null;
   end?: string | null;
+  /** 风险预算（仅 method=risk_budget 时携带；键为 symbol@source）。 */
+  risk_budget?: Record<string, number> | null;
 }
 
 /** 当前表单的回测参数快照（小数口径，日期为 ISO 或 null）。 */
@@ -72,6 +74,8 @@ export interface BasketParamsSnapshot {
   method?: string;
   /** 资产指纹（后端 params 契约含 asset_hash）；缺省时跳过比对。 */
   asset_hash?: string;
+  /** 风险预算（仅 risk_budget 方法；缺省时跳过比对）。 */
+  risk_budget?: Record<string, number>;
 }
 
 /** latest_result.params 中可与当前表单比对的子集（缺失的键不参与比对）。 */
@@ -83,6 +87,27 @@ export interface BasketResultParams {
   end?: string | null;
   method?: string;
   asset_hash?: string;
+  risk_budget?: Record<string, number>;
+}
+
+/** 历史压力窗口的逐项贡献（`contribution_pct` 为百分点，可正可负）。 */
+export interface BasketStressContribution {
+  symbol: string;
+  contribution_pct: number;
+}
+
+/** 后端 `metrics.stress_windows` 的单项压力窗口归因。 */
+export interface BasketStressWindow {
+  label: string;
+  start_date: string;
+  end_date: string;
+  /** 区间收益（百分点；缺失为 null，不伪造 0）。 */
+  return_pct: number | null;
+  /** 费用贡献（百分点，通常为负；缺失为 null）。 */
+  fee_pct: number | null;
+  /** 残差贡献（百分点；缺失为 null）。 */
+  residual_pct: number | null;
+  contributions: BasketStressContribution[];
 }
 
 function finiteNumber(value: unknown, fallback: number): number {
@@ -91,6 +116,40 @@ function finiteNumber(value: unknown, fallback: number): number {
 
 function finiteOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function parseRiskBudget(raw: unknown): Record<string, number> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key) continue;
+    const numeric =
+      typeof value === "number"
+        ? value
+        : typeof value === "string" && value.trim() !== ""
+          ? Number(value)
+          : Number.NaN;
+    if (!Number.isFinite(numeric) || numeric < 0) continue;
+    out[key] = numeric;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function riskBudgetEquals(
+  a: Record<string, number>,
+  b: Record<string, number>,
+): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!(key in b)) return false;
+    const av = a[key];
+    const bv = b[key];
+    if (!Number.isFinite(av) || !Number.isFinite(bv)) return false;
+    if (Math.abs(av - bv) > 1e-6) return false;
+  }
+  return true;
 }
 
 function metricOf(
@@ -173,6 +232,61 @@ function parseRebalanceEvents(raw: unknown): BasketRebalanceEvent[] | null {
     return typeof row.trade_date === "string" && row.trade_date !== "";
   }) as BasketRebalanceEvent[];
   return events.length > 0 ? events : null;
+}
+
+function parseStressContribution(
+  raw: unknown,
+): BasketStressContribution | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  if (typeof row.symbol !== "string" || row.symbol.trim() === "") return null;
+  const pct = finiteOrNull(row.contribution_pct);
+  if (pct == null) return null;
+  return { symbol: row.symbol, contribution_pct: pct };
+}
+
+/** 解析 `metrics.stress_windows`；缺失/非法返回 null。 */
+export function parseStressWindows(raw: unknown): BasketStressWindow[] | null {
+  if (!Array.isArray(raw)) return null;
+  const windows: BasketStressWindow[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const row = item as Record<string, unknown>;
+    const contributions = Array.isArray(row.contributions)
+      ? row.contributions
+          .map(parseStressContribution)
+          .filter((row): row is BasketStressContribution => row != null)
+      : [];
+    const label =
+      typeof row.label === "string" && row.label.trim() !== ""
+        ? row.label.trim()
+        : "";
+    const startDate =
+      typeof row.start_date === "string" ? row.start_date.slice(0, 10) : "";
+    const endDate =
+      typeof row.end_date === "string" ? row.end_date.slice(0, 10) : "";
+    const returnPct = finiteOrNull(row.return_pct);
+    if (!label && contributions.length === 0 && returnPct == null) continue;
+    windows.push({
+      label: label || `${startDate || "—"} ~ ${endDate || "—"}`,
+      start_date: startDate,
+      end_date: endDate,
+      return_pct: returnPct,
+      fee_pct: finiteOrNull(row.fee_pct),
+      residual_pct: finiteOrNull(row.residual_pct),
+      contributions,
+    });
+  }
+  return windows.length > 0 ? windows : null;
+}
+
+/** 从回测 `metrics` / `latest_result.metrics` 读取压力窗口（缺失返回空数组）。 */
+export function stressWindowsFromMetrics(metrics: unknown): BasketStressWindow[] {
+  if (!metrics || typeof metrics !== "object" || Array.isArray(metrics)) {
+    return [];
+  }
+  const raw = (metrics as Record<string, unknown>).stress_windows;
+  return parseStressWindows(raw) ?? [];
 }
 
 const SHA256_K = [
@@ -342,6 +456,9 @@ export function latestResultFromBacktest(
       start: context.start ?? null,
       end: context.end ?? null,
       asset_hash: basketAssetHash(weights),
+      ...(context.risk_budget && Object.keys(context.risk_budget).length > 0
+        ? { risk_budget: context.risk_budget }
+        : {}),
     },
     ...(equalWeightNav ? { equal_weight_nav: equalWeightNav } : {}),
     ...(rebalanceEvents ? { rebalance_events: rebalanceEvents } : {}),
@@ -362,11 +479,22 @@ export function backtestFromLatestResult(
   if (!nav) return null;
   const weights = parseWeights(latestResult.weights);
   const metrics: Record<string, number | null> = {};
-  const rawMetrics = latestResult.metrics;
-  if (rawMetrics && typeof rawMetrics === "object") {
+  const rawMetrics =
+    latestResult.metrics &&
+    typeof latestResult.metrics === "object" &&
+    !Array.isArray(latestResult.metrics)
+      ? (latestResult.metrics as Record<string, unknown>)
+      : null;
+  if (rawMetrics) {
     for (const [key, value] of Object.entries(rawMetrics)) {
       if (typeof value === "number" && Number.isFinite(value)) metrics[key] = value;
     }
+  }
+  const stressWindows =
+    parseStressWindows(rawMetrics?.stress_windows) ??
+    parseStressWindows(latestResult.stress_windows);
+  if (stressWindows) {
+    (metrics as Record<string, unknown>).stress_windows = stressWindows;
   }
   const effectiveStart =
     typeof latestResult.effective_start === "string" && latestResult.effective_start
@@ -376,28 +504,41 @@ export function backtestFromLatestResult(
     method: typeof latestResult.method === "string" ? latestResult.method : "",
     effective_start: effectiveStart,
     lookback: finiteNumber(latestResult.lookback_days, 156),
-    n_obs: finiteNumber(latestResult.n_obs, Math.max(0, nav.length - 1)),
+    n_obs: finiteOrNull(latestResult.n_obs) ?? Math.max(0, nav.length - 1),
     nav,
-    annualized_return: finiteNumber(
-      latestResult.annualized_return,
-      metricOf(metrics, "annualized_return") ?? 0,
-    ),
-    annualized_vol: finiteNumber(
-      latestResult.annualized_vol,
-      metricOf(metrics, "annualized_vol") ?? 0,
-    ),
-    max_drawdown: finiteNumber(
-      latestResult.max_drawdown,
-      metricOf(metrics, "max_drawdown") ?? 0,
-    ),
-    sharpe: finiteNumber(latestResult.sharpe, metricOf(metrics, "sharpe") ?? 0),
+    // 缺失字段保持未知（NaN/null），渲染层显示「—」，不伪造 0。
+    annualized_return:
+      finiteOrNull(latestResult.annualized_return) ??
+      metricOf(metrics, "annualized_return") ??
+      Number.NaN,
+    annualized_vol:
+      finiteOrNull(latestResult.annualized_vol) ??
+      metricOf(metrics, "annualized_vol") ??
+      Number.NaN,
+    max_drawdown:
+      finiteOrNull(latestResult.max_drawdown) ??
+      metricOf(metrics, "max_drawdown") ??
+      Number.NaN,
+    sharpe:
+      finiteOrNull(latestResult.sharpe) ??
+      metricOf(metrics, "sharpe") ??
+      Number.NaN,
     sortino: finiteOrNull(latestResult.sortino) ?? metricOf(metrics, "sortino"),
     calmar: finiteOrNull(latestResult.calmar) ?? metricOf(metrics, "calmar"),
     trading_days: finiteOrNull(latestResult.trading_days) ?? undefined,
     fees: parseFees(latestResult.fees),
-    turnover: finiteNumber(latestResult.turnover, 0),
-    turnover_total: finiteNumber(latestResult.turnover_total, 0),
-    rebalance_count: finiteNumber(latestResult.rebalance_count, 0),
+    turnover:
+      finiteOrNull(latestResult.turnover) ??
+      metricOf(metrics, "turnover") ??
+      Number.NaN,
+    turnover_total:
+      finiteOrNull(latestResult.turnover_total) ??
+      metricOf(metrics, "turnover_total") ??
+      Number.NaN,
+    rebalance_count:
+      finiteOrNull(latestResult.rebalance_count) ??
+      metricOf(metrics, "rebalance_count") ??
+      Number.NaN,
     weights,
     // 旧记录 / 服务端未提供时保持缺失，渲染侧据此不画等权曲线与调仓点、不写说明文案。
     equal_weight_nav: parseEqualWeightNav(latestResult.equal_weight_nav) ?? undefined,
@@ -416,6 +557,7 @@ const RESULT_PARAM_KEYS = [
   "start",
   "end",
   "asset_hash",
+  "risk_budget",
 ] as const;
 
 function normalizeIsoDate(value: unknown): string | null {
@@ -453,6 +595,8 @@ export function latestResultParams(
   if (typeof row.asset_hash === "string" && row.asset_hash !== "") {
     out.asset_hash = row.asset_hash.toLowerCase();
   }
+  const riskBudget = parseRiskBudget(row.risk_budget);
+  if (riskBudget) out.risk_budget = riskBudget;
   return RESULT_PARAM_KEYS.some((key) => key in out) ? out : null;
 }
 
@@ -465,7 +609,9 @@ export function paramsSnapshotFromInput(input: {
   end?: string | null;
   method?: string;
   assets?: readonly { symbol: string; source: string }[];
+  risk_budget?: Record<string, number> | null;
 }): BasketParamsSnapshot {
+  const riskBudget = parseRiskBudget(input.risk_budget);
   return {
     lookback_days: Math.max(2, Math.round(input.lookback_days)),
     rebalance_band: input.rebalance_band,
@@ -474,6 +620,7 @@ export function paramsSnapshotFromInput(input: {
     end: normalizeIsoDate(input.end),
     method: input.method,
     asset_hash: input.assets ? basketAssetHash(input.assets) : undefined,
+    ...(riskBudget ? { risk_budget: riskBudget } : {}),
   };
 }
 
@@ -519,6 +666,10 @@ export function paramsMatch(
     stored.asset_hash !== current.asset_hash.toLowerCase()
   ) {
     return false;
+  }
+  if (stored.risk_budget != null) {
+    if (current.risk_budget == null) return false;
+    if (!riskBudgetEquals(stored.risk_budget, current.risk_budget)) return false;
   }
   return true;
 }

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from typing import Any, Sequence
 
 from bp_etl import adapters
@@ -57,6 +57,7 @@ class FundNavRunner:
         channels: ChannelManager,
         *,
         today: date | None = None,
+        now: datetime | None = None,
         conn: Any = None,
     ) -> list[NavRow]:
         if adjust != "nav":
@@ -66,6 +67,7 @@ class FundNavRunner:
             return []
         today = today or datetime.now(CN).date()
         tracked: set[str] = set()
+        use_rankhandler = trade_date == today
         if conn is not None:
             # 跟踪基金要保留增长率与分红事件，单独请求原始净值记录。
             with conn.cursor() as cur:
@@ -73,14 +75,36 @@ class FundNavRunner:
                     "SELECT DISTINCT coalesce(a.fund_code,t.fund_code)"
                     " FROM (SELECT DISTINCT fund_code FROM bp_index_tracker_fund) t"
                     " LEFT JOIN bp_fund_alias a ON a.alias=t.fund_code"
-                    " AND a.verified_at <= now() AND a.valid_from<=%s"
+                    " AND a.verified_at IS NOT NULL AND a.verified_at <= now()"
+                    " AND a.valid_from<=%s"
                     " AND (a.valid_to IS NULL OR a.valid_to>=%s)",
                     (trade_date, trade_date),
                 )
                 tracked = {row[0] for row in cur.fetchall()} & wanted
+                if not use_rankhandler:
+                    # 周末/节假日/次日补跑：trade_date 是「最近一个已确认净值交易日」时，
+                    # rankhandler 每只基金的最新净值日就是该交易日（如周日补周五 12-25，
+                    # 或周一 20:00 净值披露前补周五），仍可批量取数；只有更早的历史缺口
+                    # （rankhandler 只给最新）才必须逐只走 lsjz。
+                    cur.execute(
+                        "SELECT cal_date FROM bp_trading_calendar"
+                        " WHERE market='CN' AND is_trading AND cal_date <= %s"
+                        " ORDER BY cal_date DESC LIMIT 2",
+                        (today,),
+                    )
+                    recent = [row[0] for row in cur.fetchall()]
+                    latest = recent[0] if recent else None
+                    if (
+                        latest == today
+                        and now is not None
+                        and now.timetz().replace(tzinfo=None) < dtime(20, 0)
+                    ):
+                        # 今天盘中/基金净值披露前：最近已确认净值日 = 上一交易日
+                        latest = recent[1] if len(recent) > 1 else None
+                    use_rankhandler = bool(latest and latest == trade_date)
             conn.commit()
         rank: list[NavRow] = []
-        if trade_date == today:
+        if use_rankhandler:
             ch = channels.get("em_rankhandler")
             try:
                 page, pages = 1, 1

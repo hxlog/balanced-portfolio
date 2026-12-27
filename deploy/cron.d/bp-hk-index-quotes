@@ -1,0 +1,3 @@
+# 港股指数日更（HSI/HSTECH 等）：只走腾讯源，避免东财反爬拖慢全量；不写全局 freshness
+*/20 16-23 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-hk-index-quotes.lock nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/index_quotes_free.py --markets HK --source hk_index_tx hk_index_em --no-freshness >> /var/log/bp-hk-index-quotes.log 2>&1
+0 9 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-hk-index-quotes.lock nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/index_quotes_free.py --markets HK --source hk_index_tx hk_index_em --no-freshness >> /var/log/bp-hk-index-quotes.log 2>&1

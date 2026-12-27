@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}} · Balanced Portfolio 设计系统变体</title>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="{{VARIANT}}.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <a class="brand" href="#view-tokens"><span class="brand-mark">BP</span>Balanced Portfolio</a>
+    <nav class="mainnav" aria-label="主导航">
+      <a href="#">首页</a>
+      <a href="#view-valuation" aria-current="page" data-nav="valuation">指数估值</a>
+      <a href="#view-dashboard" data-nav="dashboard">组合</a>
+      <a href="#">股指期货</a>
+      <a href="#">加密</a>
+      <a href="#">场外定价</a>
+      <a href="#">宏观</a>
+      <a href="#">方法论</a>
+      <a href="#">MCP</a>
+    </nav>
+    <div class="topbar-right">
+      <button type="button" class="iconbtn" id="themeToggle" aria-label="切换浅色/深色主题">深色</button>
+    </div>
+  </div>
+</header>
+
+<div class="variantbar">
+  <div class="variantbar-in">
+    <div class="variant-name"><span class="vtag">{{TAG}}</span> {{VARIANT_LABEL}} <span class="vnote">{{NOTE}}</span></div>
+    <div class="viewtabs" role="tablist" aria-label="预览视图">
+      <button type="button" role="tab" aria-selected="true" data-view="tokens">设计系统</button>
+      <button type="button" role="tab" aria-selected="false" data-view="valuation">指数估值</button>
+      <button type="button" role="tab" aria-selected="false" data-view="dashboard">组合</button>
+    </div>
+  </div>
+</div>
+
+<main class="wrap">
+
+<!-- ======================= 视图 1：设计系统 ======================= -->
+<section class="view active" id="view-tokens" role="tabpanel">
+  <div class="pagehead">
+    <div>
+      <h1>设计系统 · Tokens 与组件</h1>
+      <p class="lede">白底 + sky 蓝主色 + 深色模式；1px 细线分隔层级，数字一律等宽字宽（tabular-nums），动效 150–300ms 且尊重 prefers-reduced-motion。下方数值为示意样本。</p>
+    </div>
+  </div>
+
+  <div class="section grid cols-2">
+    <div class="panel">
+      <div class="panel-head"><h2>基础色彩 Token</h2><span class="hint">跟随右下角主题切换</span></div>
+      <div class="swatches">
+        <div class="swatch"><span class="chip" style="background:var(--bg)"></span><div><b>--background</b><em>#FFFFFF · 深色 #0A0A0A</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--bg-subtle)"></span><div><b>--bg-subtle</b><em>#FAFAFA · 深色 #111111</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--card)"></span><div><b>--card</b><em>#FFFFFF · 深色 #161616</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--fg)"></span><div><b>--foreground</b><em>#171717 · 深色 #EDEDED</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--fg-2)"></span><div><b>--muted-foreground</b><em>#666666 · 深色 #A1A1A1</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--fg-3)"></span><div><b>--weak-foreground</b><em>#A1A1AA · 深色 #6E6E6E</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--primary)"></span><div><b>--primary</b><em>#0284C7 · 深色 #38BDF8</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--primary-fg)"></span><div><b>--primary-foreground</b><em>#FFFFFF · 深色 #082F49</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--border)"></span><div><b>--border</b><em>rgba(0,0,0,.10) · 深色 rgba(255,255,255,.10)</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--up)"></span><div><b>--up</b><em>#16A34A · 深色 #4ADE80（仅方向性涨）</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--down)"></span><div><b>--down</b><em>#DC2626 · 深色 #F87171（仅方向性跌）</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--warning)"></span><div><b>--warning</b><em>#D97706 · 深色 #FBBF24</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--destructive)"></span><div><b>--destructive</b><em>#E5484D · 深色 #E5484D</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--success)"></span><div><b>--success</b><em>#16A34A · 深色 #4ADE80</em></div></div>
+        <div class="swatch"><span class="chip" style="background:var(--weak)"></span><div><b>--weak</b><em>#A1A1AA · 深色 #6E6E6E（衰退象限）</em></div></div>
+      </div>
+      <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
+        <div class="hint" style="margin-bottom:8px">经济象限色（首页 / Builder / Dashboard / 方法论 四处一致）</div>
+        <div class="quadrow">
+          <span class="qchip"><i class="dot" style="background:var(--warning)"></i>过热</span>
+          <span class="qchip"><i class="dot" style="background:var(--destructive)"></i>滞胀</span>
+          <span class="qchip"><i class="dot" style="background:var(--success)"></i>复苏</span>
+          <span class="qchip"><i class="dot" style="background:var(--weak)"></i>衰退</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>字体层级</h2><span class="hint">Geist 西文 + 中文回落 · Geist Mono 数字</span></div>
+      <div class="typerow"><span class="meta">Display / 34 / 600</span><span class="t-display">像机构一样配置全球大类资产</span></div>
+      <div class="typerow"><span class="meta">H1 / 26 / 600</span><span class="t-h1">指数估值</span></div>
+      <div class="typerow"><span class="meta">H2 / 18 / 600</span><span class="t-h2">Valuation Band · 沪深300</span></div>
+      <div class="typerow"><span class="meta">H3 / 15 / 600</span><span class="t-h3">行业估值热力</span></div>
+      <div class="typerow"><span class="meta">Body / 14 / 400</span><span class="t-body">风险平价把组合风险等额分配给每一类资产，使组合对单一资产的依赖最小。</span></div>
+      <div class="typerow"><span class="meta">Small / 13 / 400</span><span class="t-sm">分位基于近 5 年滚动样本，缺失值不补零，也不回退旧周频口径。</span></div>
+      <div class="typerow"><span class="meta">Caption / 12 / 400</span><span class="t-cap">数据更新至 2026-12-25 · 样本 1,203 个交易日</span></div>
+      <div class="typerow"><span class="meta">Number / 30 / 600</span><span class="t-num">13.42× <em style="font-style:normal;font-size:14px;color:var(--fg-2)">· 68.2%</em></span></div>
+    </div>
+  </div>
+
+  <div class="section grid cols-2">
+    <div class="panel">
+      <div class="panel-head"><h2>组件</h2><span class="hint">按钮 · 分段 · 徽章 · 输入</span></div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+        <button type="button" class="btn primary">新建篮子</button>
+        <button type="button" class="btn">导出 CSV</button>
+        <button type="button" class="btn ghost">重试</button>
+        <button type="button" class="btn sm">小型</button>
+        <button type="button" class="btn sm primary">小型主操作</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px">
+        <div class="seg" aria-label="窗口"><button type="button">1年</button><button type="button">3年</button><button type="button" aria-pressed="true">5年</button><button type="button">10年</button><button type="button">全部</button></div>
+        <div class="seg" aria-label="指标"><button type="button" aria-pressed="true">PE TTM</button><button type="button">PB</button><button type="button">股息率</button><button type="button">风险溢价</button></div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:14px">
+        <span class="badge ok">低估</span>
+        <span class="badge primary">中性</span>
+        <span class="badge bad">高估</span>
+        <span class="badge warn">滞后</span>
+        <span class="badge weak">示例 · 只读</span>
+        <span class="badge">风险平价</span>
+      </div>
+      <div style="margin-top:14px"><input class="input" placeholder="搜索指数名称或代码" aria-label="搜索示例"></div>
+      <div style="margin-top:14px">
+        <div class="pbar"><i class="mid" style="width:68.2%"></i></div>
+        <div class="hint" style="margin-top:6px">PE 分位 68.2%（中性区间 30–70）</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>图表调色 · 动效</h2><span class="hint">全部经 chart-theme.ts 读取</span></div>
+      <div class="hint" style="margin-bottom:4px">分类序列 palette（sky 为首色）</div>
+      <div class="palrow">
+        <i style="background:#0284C7"></i><i style="background:#16A34A"></i><i style="background:#D97706"></i><i style="background:#DC2626"></i><i style="background:#7C3AED"></i><i style="background:#0891B2"></i><i style="background:#DB2777"></i><i style="background:#65A30D"></i>
+      </div>
+      <div class="hint" style="margin:12px 0 4px">相关性热力 rdBu（蓝–白–红）</div>
+      <div class="ramp"><i style="background:#2166AC"></i><i style="background:#4393C3"></i><i style="background:#92C5DE"></i><i style="background:#D1E5F0"></i><i style="background:#F7F7F7"></i><i style="background:#FDDBC7"></i><i style="background:#F4A582"></i><i style="background:#D6604D"></i><i style="background:#B2182B"></i></div>
+      <div class="hint" style="margin:12px 0 4px">估值热力连续色阶（低分位绿 → 中位琥珀 → 高分位红）</div>
+      <div class="ramp"><i style="background:#16A34A"></i><i style="background:#7CB33A"></i><i style="background:#D97706"></i><i style="background:#E2760B"></i><i style="background:#DC2626"></i></div>
+      <div class="hint" style="margin:14px 0 6px">动效 token：fast 150ms · base 180ms · enter 300ms · ease-out-soft</div>
+      <div class="motion-row">
+        <span class="motion-chip">悬停我（180ms 颜色/位移）</span>
+        <span class="motion-chip">切换 150ms</span>
+        <span class="motion-chip">入场 300ms / 8px</span>
+      </div>
+      <p class="mvi-note">prefers-reduced-motion 时全部降为 0.001ms；图表切换保持坐标区高度，不产生 layout shift。</p>
+    </div>
+  </div>
+
+  <p class="footnote">说明：本文件是 2026-12-27 设计系统变体（{{TAG}} · {{VARIANT_LABEL}}），所有数字为示意样本，不是线上数据。选型记录见 docs/design/2026-12-27-design-system-final.md。</p>
+</section>
+
+<!-- ======================= 视图 2：指数估值 ======================= -->
+<section class="view" id="view-valuation" role="tabpanel">
+  <div class="pagehead">
+    <div>
+      <h1>指数估值</h1>
+      <p class="sub">Valuation Band · 行业热力 · 红利吸引力 · 估值矩阵 · 日频 MVI</p>
+    </div>
+    <div class="head-right">
+      <span class="fresh"><i class="dot ok"></i>数据更新至 2026-12-25</span>
+      <span class="badge primary">MVI 已发布 · v2</span>
+    </div>
+  </div>
+
+  <div class="section" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:flex-end">
+    <div class="seg" aria-label="样本窗口"><button type="button">1年</button><button type="button">3年</button><button type="button" aria-pressed="true">5年</button><button type="button">10年</button><button type="button">全部</button></div>
+  </div>
+
+  <section class="section">
+    <div class="grid cols-5" id="proxyCards"></div>
+  </section>
+
+  <section class="section grid cols-3">
+    <div class="panel span-2">
+      <div class="panel-head">
+        <div><h2>Valuation Band</h2><span class="hint">PE TTM · 5 年分位带 · 右轴同日收盘</span></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <div class="seg" aria-label="指数"><button type="button">上证50</button><button type="button" aria-pressed="true">沪深300</button><button type="button">中证A500</button><button type="button">中证500</button><button type="button">中证1000</button></div>
+          <div class="seg" aria-label="带模式"><button type="button" aria-pressed="true">分位带</button><button type="button">标准差</button></div>
+        </div>
+      </div>
+      <div class="band-stats">
+        <span>PE 当前 <b>13.42×</b></span>
+        <span>5 年分位 <b class="warnc">68.2%</b></span>
+        <span class="badge primary">中性</span>
+        <span>中位数 <b>12.36</b></span>
+        <span>均值 <b>12.58</b></span>
+      </div>
+      <div class="chartbox">
+        <svg id="bandChart" viewBox="0 0 860 300" role="img" aria-label="沪深300 PE TTM 历史估值带与收盘价"></svg>
+        <div class="tooltip" id="bandTooltip"></div>
+      </div>
+      <div class="chart-legend">
+        <span><i style="background:#0284C7"></i>PE TTM</span>
+        <span><i style="background:#8a94a6"></i>收盘价（右轴）</span>
+        <span><i class="dashed" style="color:#d97706"></i>均值</span>
+        <span><i class="dashed" style="color:#a1a1aa"></i>中位数</span>
+        <span><i style="background:#0284C7;opacity:.16"></i>25–75 分位带</span>
+        <span><i style="background:#0284C7;opacity:.08"></i>10–90 分位带</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><div><h2>行业估值热力</h2><span class="hint">近 3 年 PE × PB 分位等权 · 连续色阶</span></div></div>
+      <div class="heat-grid" id="heatGrid"></div>
+      <div class="heat-scale"><span>0 低</span><span class="ramp"><i style="background:#16A34A"></i><i style="background:#a89a2a"></i><i style="background:#d97706"></i><i style="background:#e2760b"></i><i style="background:#dc2626"></i></span><span>100 高</span></div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="panel">
+      <div class="panel-head"><div><h2>红利指数吸引力</h2><span class="hint">股息率（TTM）与 5 年分位</span></div><div class="seg"><button type="button" aria-pressed="true">股息率</button><button type="button">PE</button><button type="button">PB</button></div></div>
+      <div class="divlist" id="dividendList"></div>
+    </div>
+  </section>
+
+  <section class="section grid cols-2">
+    <div class="panel">
+      <div class="panel-head"><div><h2>估值矩阵 · ROE × PB</h2><span class="hint">横轴 PB，纵轴 ROE(TTM)；气泡=股息率</span></div></div>
+      <div class="scatter"><svg id="scatterRoePb" viewBox="0 0 420 240" role="img" aria-label="ROE 与 PB 散点图"></svg></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><div><h2>估值矩阵 · PB 分位 × 股息率</h2><span class="hint">横轴 PB 5 年分位，纵轴股息率</span></div></div>
+      <div class="scatter"><svg id="scatterPbDiv" viewBox="0 0 420 240" role="img" aria-label="PB 分位与股息率散点图"></svg></div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="panel">
+      <div class="panel-head">
+        <div><h2>日频 MVI · 市场机会指数</h2><span class="hint">mvi_daily_v2 · 0 = 机会差，100 = 机会好 · 已过自动门禁</span></div>
+        <span class="badge ok"><i class="dot ok" style="margin-right:4px"></i>已发布至 bp_mvi_published</span>
+      </div>
+      <div class="mvi-grid">
+        <div>
+          <div class="mvi-score"><span class="big">63.1</span><span class="badge primary">机会偏高</span></div>
+          <div class="mvi-sub">
+            <div class="mvi-subrow"><span>估值分</span><div class="vbar"><i style="left:51.9%"></i></div><b>51.9</b></div>
+            <div class="hint" style="display:flex;justify-content:space-between;font-size:11px"><span>0 便宜</span><span>100 昂贵</span></div>
+            <div class="mvi-subrow"><span>风险分</span><div class="vbar"><i style="left:1.8%"></i></div><b>1.8</b></div>
+            <div class="hint" style="display:flex;justify-content:space-between;font-size:11px"><span>0 冷清</span><span>100 过热</span></div>
+          </div>
+          <p class="mvi-note">机会 MVI = 0.70 × (100 − 估值分) + 0.30 × (100 − 风险分)。当前估值分中性（PE TTM 756 日滚动分位均值）、风险分冷清（250 日乖离与 120 日涨幅分位极低），机会分偏高。<br>PIT 口径：vendor_backfilled_history（非 point-in-time 完整）；未来 252 有效交易日标签。</p>
+        </div>
+        <div class="tablewrap">
+          <table class="tbl">
+            <thead><tr><th>样本外检验（13 个标签成熟年块）</th><th class="num">分块 IC</th><th class="num">ICIR</th><th class="num">判定</th></tr></thead>
+            <tbody>
+              <tr><td class="name">估值分 → 未来 252 日收益</td><td class="num">−0.419</td><td class="num">−0.86</td><td><span class="badge ok">通过</span></td></tr>
+              <tr><td class="name">风险分 → 未来 252 日收益</td><td class="num">−0.487</td><td class="num">−1.62</td><td><span class="badge ok">通过</span></td></tr>
+              <tr><td class="name">风险分 → 未来最大回撤</td><td class="num">+0.306</td><td class="num">—</td><td><span class="badge ok">通过</span></td></tr>
+              <tr><td class="name">MVI 总分 → 未来 252 日收益</td><td class="num">+0.464</td><td class="num">+1.03</td><td><span class="badge ok">通过</span> <span class="faint">p = 0.0029</span></td></tr>
+              <tr><td class="name">分块符号一致性</td><td class="num">76.9%</td><td class="num">n = 3,016</td><td><span class="badge ok">通过</span></td></tr>
+            </tbody>
+          </table>
+          <p class="mvi-note">门禁阈值、purged 年块、bootstrap(500, seed 20260101) 与 early/recent 稳定性检验写死在 bp_api/quant/mvi_daily_v2.py 与测试中。达标由 <b class="mono" style="font-weight:500">auto_gate:mvi_daily_v2</b> 自动写入 bp_mvi_publication；未达标只保留研究表，不展示分数。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="panel">
+      <div class="panel-head"><div><h2>指数列表</h2><span class="hint">共 521 只 · 按 PE 分位降序</span></div><span class="hint">示意样本</span></div>
+      <div class="tablewrap">
+        <table class="tbl">
+          <thead><tr><th>指数</th><th>行业</th><th class="num">PE TTM</th><th class="num">PE 分位</th><th class="num">PB</th><th class="num">PB 分位</th><th class="num">股息率</th><th class="num">最新交易日</th></tr></thead>
+          <tbody>
+            <tr><td><span class="name">沪深300</span><span class="code">000300</span></td><td class="muted">宽基</td><td class="num">13.42</td><td class="num down">68.2%</td><td class="num">1.51</td><td class="num">63.0%</td><td class="num">3.12%</td><td class="num">2026-12-25</td></tr>
+            <tr><td><span class="name">中证1000</span><span class="code">000852</span></td><td class="muted">宽基</td><td class="num">38.64</td><td class="num down">71.9%</td><td class="num">2.74</td><td class="num down">69.0%</td><td class="num">1.12%</td><td class="num">2026-12-25</td></tr>
+            <tr><td><span class="name">科创50</span><span class="code">000688</span></td><td class="muted">宽基</td><td class="num">58.74</td><td class="num">64.1%</td><td class="num">5.36</td><td class="num">61.0%</td><td class="num">0.72%</td><td class="num">2026-12-25</td></tr>
+            <tr><td><span class="name">中证A500</span><span class="code">000510</span></td><td class="muted">宽基</td><td class="num">14.06</td><td class="num">55.4%</td><td class="num">1.62</td><td class="num">57.0%</td><td class="num">2.68%</td><td class="num">2026-12-25</td></tr>
+            <tr><td><span class="name">创业板指</span><span class="code">399006</span></td><td class="muted">宽基</td><td class="num">32.18</td><td class="num">43.5%</td><td class="num">4.12</td><td class="num">45.0%</td><td class="num">1.06%</td><td class="num">2026-12-25</td></tr>
+            <tr><td><span class="name">上证50</span><span class="code">000016</span></td><td class="muted">宽基</td><td class="num">10.86</td><td class="num">41.2%</td><td class="num">1.18</td><td class="num">38.0%</td><td class="num">3.42%</td><td class="num">2026-12-25</td></tr>
+            <tr><td><span class="name">中证500</span><span class="code">000905</span></td><td class="muted">宽基</td><td class="num">25.31</td><td class="num">38.6%</td><td class="num">2.05</td><td class="num">42.0%</td><td class="num">1.74%</td><td class="num">2026-12-25</td></tr>
+            <tr><td><span class="name">中证红利</span><span class="code">000922</span></td><td class="muted">策略</td><td class="num">7.92</td><td class="num up">28.4%</td><td class="num">0.86</td><td class="num">31.0%</td><td class="num">5.42%</td><td class="num">2026-12-25</td></tr>
+            <tr><td><span class="name">中证白酒</span><span class="code">399997</span></td><td class="muted">行业</td><td class="num">19.62</td><td class="num up">12.8%</td><td class="num">4.21</td><td class="num">15.0%</td><td class="num">3.86%</td><td class="num">2026-12-25</td></tr>
+            <tr><td><span class="name">国证2000</span><span class="code">399303</span></td><td class="muted">宽基</td><td class="num faint">—</td><td class="num faint">—</td><td class="num faint">—</td><td class="num faint">—</td><td class="num faint">—</td><td class="num">2026-12-25</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <p class="footnote">示意数据：沪深300 等数值为设计稿样本，不代表线上行情。实际页面由服务端快照 + bp_mvi_published 渲染。</p>
+</section>
+
+<!-- ======================= 视图 3：组合（一篮子） ======================= -->
+<section class="view" id="view-dashboard" role="tabpanel">
+  <div class="dash">
+    <aside class="toc" aria-label="页面目录">
+      <div class="toc-title">本页目录</div>
+      <a href="#baskets" class="active">篮子方案</a>
+      <a href="#guide">权限与口径</a>
+    </aside>
+    <div class="dash-main">
+      <div class="modeseg">
+        <div class="seg" role="tablist" aria-label="组合模式">
+          <button type="button" role="tab" aria-pressed="false">四象限</button>
+          <button type="button" role="tab" aria-pressed="true">一篮子</button>
+        </div>
+      </div>
+      <div class="pagehead" style="margin-bottom:16px">
+        <div>
+          <h1>风险平价组合</h1>
+          <p class="sub">我的方案优先，示例置尾 · 权重、净值与指标均来自已保存的回测结果</p>
+        </div>
+        <div class="head-right">
+          <span class="fresh"><i class="dot ok"></i>数据更新至 2026-12-25</span>
+          <button type="button" class="btn primary">新建篮子</button>
+        </div>
+      </div>
+
+      <section id="baskets">
+        <div class="grid cols-2" id="basketGrid"></div>
+      </section>
+
+      <section class="section panel" id="guide" style="margin-top:20px">
+        <div class="panel-head"><h2>权限与口径</h2></div>
+        <ul class="guide">
+          <li>「我的方案」为当前登录账户保存的篮子，可编辑、重算、删除；「示例」只读，可复制为自己的方案。</li>
+          <li>权重环展示前 5 大权重与「其他」；缺失历史或旧结果保持「—」，不以 0 或等权回填。</li>
+          <li>风险平价将风险贡献等额分配；六种优化算法：风险平价、最大夏普、最大索提诺、最小方差、等权、风险预算。</li>
+          <li>回测默认无风险利率 1.50%、再平衡带 5.00%（均可显式填 0）；交易成本含佣金 0.03%、滑点 0.10%、卖出印花税 0.10%。</li>
+        </ul>
+      </section>
+
+      <p class="footnote">示意数据：篮子名称、权重与指标为设计稿样本，不是线上回测结果。</p>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

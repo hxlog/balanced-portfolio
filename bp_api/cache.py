@@ -80,3 +80,15 @@ def incr_with_ttl(key: str, ttl_seconds: int) -> int:
     except Exception:
         return 0
 
+
+def get_count(key: str) -> int:
+    """读取计数键当前值（不递增）；Redis 不可用返回 0。"""
+    client = _client()
+    if client is None:
+        return 0
+    try:
+        raw = client.get(key)
+        return int(raw) if raw is not None else 0
+    except Exception:
+        return 0
+

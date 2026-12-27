@@ -95,13 +95,13 @@ def _phoenix_spec(vol: float) -> dict:
     )
 
 
-def _airbag_spec(vol: float) -> dict:
+def _airbag_spec(vol: float, maturity_date: str = "2019-01-03") -> dict:
     return _base_spec(
         product_type="airbag",
         engine="analytic",
         valuation_date="2018-01-04",
         start_date="2018-01-04",
-        maturity_date="2019-01-03",
+        maturity_date=maturity_date,
         r=0.02,
         q=0.0,
         vol=vol,
@@ -141,6 +141,35 @@ def test_phoenix_golden_system_pv(vol: float, expected: float):
 def test_airbag_golden_analytic_pv(vol: float, expected: float):
     pv = _pv(_airbag_spec(vol))
     assert pv == pytest.approx(expected, rel=0.005), pv
+
+
+@pytest.mark.parametrize("vol,expected", [(0.35, 16390.07), (0.25, 39491.07)])
+def test_airbag_golden_analytic_pv_20190104_script_reference(vol: float, expected: float):
+    """脚本口径：2019-01-04 到期 365 天（与 PDF 2019-01-03 分开列示，不混同目标）。"""
+    pv = _pv(_airbag_spec(vol, maturity_date="2019-01-04"))
+    assert pv == pytest.approx(expected, rel=0.005), pv
+
+
+@pytest.mark.parametrize("vol,expected_0103,expected_0104", [
+    (0.35, 16389.46, 16390.07),
+    (0.25, 39491.07, 39491.07),
+])
+def test_airbag_two_maturities_report_difference(vol, expected_0103, expected_0104, capsys):
+    """两到期日、两档波动实际运行并报告差值；不将相异日历目标硬断言相同。"""
+    pv_0103 = _pv(_airbag_spec(vol, maturity_date="2019-01-03"))
+    pv_0104 = _pv(_airbag_spec(vol, maturity_date="2019-01-04"))
+    diff = pv_0104 - pv_0103
+    with capsys.disabled():
+        print(
+            f"[airbag golden] vol={vol:.0%} "
+            f"2019-01-03 PV={pv_0103:.2f} (ref {expected_0103:.2f}) vs "
+            f"2019-01-04 PV={pv_0104:.2f} (ref {expected_0104:.2f}); "
+            f"diff={diff:.2f}"
+        )
+    assert pv_0103 == pytest.approx(expected_0103, rel=0.005), pv_0103
+    assert pv_0104 == pytest.approx(expected_0104, rel=0.005), pv_0104
+    # 两个到期日只差 1 个自然日，理论价值差异应为小量
+    assert abs(diff) < max(abs(pv_0103), abs(pv_0104), 1.0) * 0.02
 
 
 def _reference_barrier_mc(vol: float, n_paths: int = 500_000, seed: int = 20210412) -> float:

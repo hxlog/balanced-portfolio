@@ -36,6 +36,10 @@ class FakeCursor:
             self.conn._fetchone = (
                 (self.conn.prev_close,) if self.conn.prev_close is not None else None
             )
+        elif sql.startswith("SELECT max(trade_date) FROM "):
+            self.conn._fetchone = (
+                (self.conn.table_max,) if self.conn.table_max is not None else None
+            )
         elif "GROUP BY" in sql:
             self.conn._fetchall = self.conn.group_rows
         elif "SELECT" in sql:
@@ -52,9 +56,13 @@ class FakeCursor:
 
 
 class FakeConn:
-    def __init__(self, *, prev_close: float | None = None, group_rows: list | None = None) -> None:
+    def __init__(
+        self, *, prev_close: float | None = None, group_rows: list | None = None,
+        table_max: date | None = date(2026, 11, 23),
+    ) -> None:
         self.prev_close = prev_close
         self.group_rows = group_rows or []
+        self.table_max = table_max
         self.queries: list[tuple[str, object]] = []
         self.executed: list[tuple[str, list]] = []
         self._fetchone = None
@@ -131,7 +139,11 @@ def test_refresh_coverage_incremental_bar() -> None:
     sql, payload = conn.executed[0]
     assert "ON CONFLICT (kind, code, adjust)" in sql
     assert ("stock", "600036", "hfq", D2) in payload
-    assert any("GROUP BY" in q for q, _ in conn.queries)
+    group_queries = [(q, p) for q, p in conn.queries if "GROUP BY" in q]
+    assert group_queries, "应执行覆盖聚合查询"
+    q, params = group_queries[0]
+    assert "trade_date >= %s" in q, "必须带时间窗以触发超表分块裁剪（防全表扫描 OOM）"
+    assert params == (["600036"], date(2026, 10, 9))
 
 
 def test_refresh_coverage_nav() -> None:
@@ -140,6 +152,15 @@ def test_refresh_coverage_nav() -> None:
     assert n == 1
     _, payload = conn.executed[0]
     assert payload[0] == ("fund", "110011", "", D2)
+    q, params = conn.queries[-1]
+    assert "fund_code = ANY(%s) AND trade_date >= %s" in q
+    assert params == (["110011"], date(2026, 10, 9))
+
+
+def test_refresh_coverage_skips_when_table_empty() -> None:
+    conn = FakeConn(group_rows=[("110011", "", D2)], table_max=None)
+    assert refresh_coverage(conn, FUND, ["110011"]) == 0
+    assert conn.executed == []
 
 def test_write_bars_index_table() -> None:
     from bp_etl.adapters.base import Bar
@@ -170,3 +191,15 @@ def test_write_bars_normalizes_ohlc_with_close_outside_high_low() -> None:
     assert payload["close"] == pytest.approx(56.6)
     assert payload["high"] >= payload["close"]
     assert payload["low"] <= payload["close"]
+
+
+def test_fill_pct_change_bfq_uses_cross_source_prev_close() -> None:
+    """港股 bfq 在新浪/腾讯源间轮换：bfq 前收必须按同 adjust 全来源取，不按 source 拆开。"""
+    conn = FakeConn(prev_close=2.42)
+    bars = [_bar("00810", D2, 2.22, source="sina_hk_kline", adjust="bfq")]
+    filled = fill_pct_change(conn, REGISTRY["hk_stock"], bars)
+    assert filled[0].pct_change == pytest.approx((2.22 / 2.42 - 1) * 100, abs=1e-6)
+    first_sql, first_params = conn.queries[0]
+    assert "SELECT close FROM bp_stock_quote_daily" in first_sql
+    assert "source = %s" not in first_sql, "bfq 前收应先跨来源查询"
+    assert first_params == ("00810", D2, "bfq")

@@ -101,9 +101,12 @@ export default function AdminAssetsPage() {
   const { isSuperAdmin, canManageAssets, ready } = useAuth();
   const [assets, setAssets] = useState<AdminAsset[]>([]);
   const [sources, setSources] = useState<DataSource[]>([]);
-  // loading 仅首屏 true; 后续刷新走 refreshing —— 刷新期间**不卸载** <Table>, 避免容器塌陷导致滚动位置复位。
-  const [loading, setLoading] = useState(true);
+  // 懒加载：打开页面只拉轻量的数据源清单，不预拉全量投资品；输入搜索或选择筛选条件后才加载。
+  // loading 仅在显式触发加载时为 true; 后续刷新走 refreshing —— 刷新期间**不卸载** <Table>。
+  const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [assetsLoaded, setAssetsLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const loadedRef = useRef(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [probeOk, setProbeOk] = useState(false);
@@ -149,22 +152,51 @@ export default function AdminAssetsPage() {
     const silent = opts?.silent ?? loadedRef.current;
     if (silent) setRefreshing(true);
     else setLoading(true);
+    setLoadError(null);
     try {
       const [a, s] = await Promise.all([api.listAdminAssets(), api.listDataSources()]);
       setAssets(a.assets);
       setSources(s.data_sources);
       loadedRef.current = true;
+      setAssetsLoaded(true);
       // 组合引用随列表一起刷新(不阻塞主流程): 删除/停用确认框要据此列出受影响组合
       void loadAssetRefs();
+    } catch (error) {
+      // 记录失败，避免懒加载 effect 在 loading 复位后立即重试造成无限循环；用户可手动重试。
+      setLoadError(error instanceof Error ? error.message : "投资品列表加载失败");
     } finally {
       setRefreshing(false);
       setLoading(false);
     }
   };
 
+  /** 只拉数据源清单（轻量；供新增资产表单与筛选项使用），不拉全量投资品。 */
+  const loadSources = async () => {
+    try {
+      const s = await api.listDataSources();
+      setSources(s.data_sources);
+    } catch {
+      /* 数据源清单失败不阻塞页面；显式加载投资品时会一并重试 */
+    }
+  };
+
   useEffect(() => {
-    if (canManageAssets) void load();
+    if (canManageAssets) void loadSources();
   }, [canManageAssets]);
+
+  // 懒加载触发：搜索 / 任一筛选条件变更后，才首次拉取全量投资品（之后在内存中过滤）。
+  const hasListFilter =
+    search.trim().length > 0 ||
+    sourceFilter !== "all" ||
+    statusFilter !== "all" ||
+    laggingOnly ||
+    minRows.trim().length > 0;
+  useEffect(() => {
+    if (canManageAssets && hasListFilter && !assetsLoaded && !loading && !loadError) {
+      void load({ silent: false });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canManageAssets, hasListFilter, assetsLoaded, loading, loadError]);
 
   const selectedSource = useMemo(
     () => sources.find((s) => s.code === form.source),
@@ -181,8 +213,15 @@ export default function AdminAssetsPage() {
   // 数据源筛选项来自**资产上实际出现的 logical_source**(表格第 3 列渲染的就是它),
   // 不再用 sources.vendor —— 两者不是一回事, 旧实现会出现「选了筛不到 / 筛了还显示」。
   const logicalSources = useMemo(
-    () => Array.from(new Set(assets.map((a) => a.logical_source).filter(Boolean))).sort() as string[],
-    [assets],
+    () =>
+      Array.from(
+        new Set([
+          ...assets.map((a) => a.logical_source),
+          // 懒加载完成前也给出可选逻辑源（来自轻量数据源清单），否则「逻辑源」下拉没有选项、无法触发加载。
+          ...sources.map((src) => src.code),
+        ].filter(Boolean)),
+      ).sort() as string[],
+    [assets, sources],
   );
 
   const filteredAssets = useMemo(() => {
@@ -524,10 +563,7 @@ export default function AdminAssetsPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">统一资产池（全市场搜索）</CardTitle>
-          <CardDescription>
-            A 股 / 指数 / 基金 / ETF 全市场检索与行情覆盖状态；复权口径：不复权 / 后复权（回测默认后复权；qfq 已停用）。
-          </CardDescription>
+          <CardTitle className="text-base">资产池</CardTitle>
         </CardHeader>
         <CardContent className="pt-0 sm:pt-0">
           <UnifiedAssetsPanel className="max-h-[420px] overflow-y-auto pr-1" />
@@ -789,12 +825,34 @@ export default function AdminAssetsPage() {
               onChange={(e) => setMinRows(e.target.value)}
               className="w-[110px] font-mono"
             />
-            <span className="text-xs text-muted-foreground">共 {filteredAssets.length} 项</span>
+            <span className="text-xs text-muted-foreground">
+              {assetsLoaded ? "共 " + filteredAssets.length + " 项" : "尚未加载列表"}
+            </span>
           </div>
         </CardHeader>
         <CardContent className="overflow-x-auto pt-0 sm:pt-0">
           {loading ? (
             <TableSkeleton rows={10} columns={8} firstColWidth="w-40" />
+          ) : !assetsLoaded ? (
+            <div className="flex flex-col items-center gap-2 py-10 text-center">
+              {loadError ? (
+                <>
+                  <p className="text-sm text-destructive">投资品列表加载失败：{loadError}</p>
+                  <Button variant="outline" size="sm" onClick={() => void load({ silent: false })}>
+                    重试
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <p className="text-sm text-muted-foreground">
+                    输入名称 / 代码搜索，或选择任一筛选条件后加载投资品列表（不预拉全量数据）。
+                  </p>
+                  <Button variant="outline" size="sm" onClick={() => void load({ silent: false })}>
+                    加载全部投资品
+                  </Button>
+                </>
+              )}
+            </div>
           ) : (
             <Table className="min-w-[1080px]">
               <TableHeader>

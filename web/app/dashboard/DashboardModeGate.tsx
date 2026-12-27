@@ -3,28 +3,23 @@
 import { useCallback, useEffect, useState, useTransition } from "react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
-import {
-  CenteredPageContainer,
-  PageModeHeader,
-} from "@/app/builder/PageModeHeader";
+import { DashboardToc, type TocItem } from "@/components/DashboardToc";
+import { ModeSwitch } from "@/app/builder/ModeSwitch";
 import { modeFromQuery, modeHref, type PageMode } from "@/lib/basket-mode";
 import DashboardClient from "./DashboardClient";
 import { DashboardBaskets } from "./DashboardBaskets";
 import { DashboardContentSkeleton } from "./DashboardSkeleton";
 
+const BASKET_TOC_ITEMS: TocItem[] = [
+  { id: "baskets", label: "篮子方案" },
+  { id: "baskets-guide", label: "权限与口径" },
+];
+
 /**
- * Dashboard 顶层模式 shell：与 /builder 共用同一组「四象限组合 / 一篮子资产」切换按钮。
- *
- * 局部 shell（需求 P2-1：切换响应 ≤300ms）：
- * - 模式条状态同步更新 → pill 立刻高亮；
- * - 内容区用 React transition 低优先级切换，旧内容保留到新内容可渲染（避免空窗）；
- * - URL 用原生 history.pushState 更新（Next 会同步 useSearchParams），不发 RSC 请求；
- * - Link prefetch 仍然预热两种模式的页面，中键/新标签打开依旧是完整、可分享的 URL。
- *
- * 布局对齐（需求 P2-1）：四象限模式内容列左侧有 TOC，模式条容器因此预留同样的
- * TOC 留白；一篮子模式也保留该留白，切换时模式条不水平跳动。
- *
- * 服务端 mode 参数仍决定首屏渲染与 demo 数据预取；客户端状态只负责后续切换。
+ * Dashboard 顶层模式 shell：
+ * - 模式切换左对齐，内容区沿用统一左侧 DashboardToc（桌面）；
+ * - 一篮子模式同样有左侧目录与相同内容列起点；
+ * - 局部 shell 切换不丢 URL 参数，保留前进/后退同步与骨架回退。
  */
 export function DashboardModeGate({
   mode: initialMode,
@@ -33,14 +28,10 @@ export function DashboardModeGate({
   mode: PageMode;
   initialDemo: Parameters<typeof DashboardClient>[0]["initialDemo"];
 }) {
-  // 模式条（同步、即时反馈）与内容区（transition、低优先级）分开，让 pill 永远先响应。
   const [mode, setMode] = useState<PageMode>(initialMode);
   const [contentMode, setContentMode] = useState<PageMode>(initialMode);
   const [, startTransition] = useTransition();
 
-  // URL → 本地状态：只监听浏览器前进/后退。**不要**用 useSearchParams 初始化/同步：
-  // PPR 首屏时 useSearchParams 可能先是空串，会在服务端流式 chunk 尚未替换 fallback 时
-  // 触发客户端切换内容树，导致 streaming 替换报 HierarchyRequestError 与 hydration 失配。
   useEffect(() => {
     const onPopState = () => {
       const next = modeFromQuery(new URLSearchParams(window.location.search));
@@ -58,41 +49,59 @@ export function DashboardModeGate({
       startTransition(() => setContentMode(next));
       if (typeof window !== "undefined") {
         const params = new URLSearchParams(window.location.search);
-        window.history.pushState(null, "", modeHref("/dashboard", params.toString(), next));
+        window.history.pushState(
+          null,
+          "",
+          modeHref("/dashboard", params.toString(), next),
+        );
       }
     },
     [mode],
   );
 
   return (
-    <>
-      <CenteredPageContainer reserveToc className="pt-6">
-        <PageModeHeader
-          mode={mode}
-          basePath="/dashboard"
-          onSelect={handleSelect}
-          ariaLabel="Dashboard 视图模式"
-          trailing={
-            mode === "basket" ? (
-              <Button asChild size="sm" className="h-8">
+    <div className="min-h-screen bg-background text-foreground">
+
+      <div className="mx-auto w-full max-w-[1600px] px-4 pt-5 sm:px-6">
+        <div className="flex flex-col gap-3 lg:pl-[12.5rem]">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 items-center">
+              <ModeSwitch
+                mode={mode}
+                basePath="/dashboard"
+                onSelect={handleSelect}
+                ariaLabel="Dashboard 视图模式"
+              />
+            </div>
+            {mode === "basket" ? (
+              <Button
+                asChild
+                size="sm"
+                className="h-9 w-fit rounded-lg px-3.5 text-xs"
+              >
                 <Link href="/builder?mode=basket" prefetch>
                   新建篮子
                 </Link>
               </Button>
-            ) : null
-          }
-        />
-      </CenteredPageContainer>
+            ) : null}
+          </div>
+        </div>
+      </div>
 
       {contentMode === "basket" ? (
-        <CenteredPageContainer reserveToc className="pt-4 pb-12">
-          <DashboardBaskets />
-        </CenteredPageContainer>
+        <div className="mx-auto w-full max-w-[1600px] px-4 pb-12 pt-4 sm:px-6">
+          <div className="flex gap-6">
+            <DashboardToc items={BASKET_TOC_ITEMS} />
+            <div className="min-w-0 flex-1">
+              <DashboardBaskets />
+            </div>
+          </div>
+        </div>
       ) : contentMode === "quadrant" ? (
         <DashboardClient initialDemo={initialDemo} />
       ) : (
         <DashboardContentSkeleton />
       )}
-    </>
+    </div>
   );
 }

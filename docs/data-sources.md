@@ -2,13 +2,13 @@
 
 > 维护时间：2026-09-01（实盘探测，非文档假设）。修改 ETF/指数取数前先看本表，避免混用复权口径污染收益序列。
 
-## ETF 三源复权能力
+## ETF 多源复权能力（2026-12-27 起仅保留 bfq/hfq）
 
-| 源 | 适配器 | 不复权 | 前复权 qfq | 后复权 hfq | 绝对价口径 | 历史深度 |
-|---|---|---|---|---|---|---|
-| 东财 `fund_etf_hist_em` | `etf_em` | ✅ | ✅ `adjust=qfq` | ✅ `adjust=hfq` | **价格**（如 511580≈109） | 全量 |
-| 腾讯 `ifzq.gtimg.cn/appstock/app/fqkline/get`（原 `web.ifzq` 已 WAF，2026-11-22 切换） | `etf_tx` | ✅ | ✅ `qfqday` | ✅ `hfqday` | **单位累计净值**（每份 1.0 起步，如 511580 hfq=1.097） | 约 3200+ 日（800/页分页） |
-| 新浪 `fund_etf_hist_sina` | `etf_sina` | ✅ | ❌（需 `qfq.js` 因子合成，未实现） | ❌（需 `hfq.js` 因子合成，未实现） | 价格（不复权） | 全量 |
+| 源 | 适配器 | 不复权 | 后复权 hfq | 绝对价口径 | 历史深度 |
+|---|---|---|---|---|---|
+| 东财 `fund_etf_hist_em` | `etf_em` | ✅ | ✅ `adjust=hfq` | **价格**（如 511580≈109） | 全量 |
+| 腾讯 `ifzq.gtimg.cn/appstock/app/fqkline/get`（原 `web.ifzq` 已 WAF，2026-11-22 切换） | `etf_tx` | ✅ | ✅ `hfqday` | **单位累计净值**（每份 1.0 起步，如 511580 hfq=1.097） | 约 3200+ 日（800/页分页） |
+| 新浪 `fund_etf_hist_sina` | `etf_sina` | ✅ | ❌（需 `hfq.js` 因子合成，未实现） | 价格（不复权） | 全量 |
 
 ## 指数（不复权，代码通用性）
 
@@ -20,15 +20,15 @@
 ## 复权口径结论（关键约束）
 
 1. **后复权 hfq 是唯一回测/入库口径**（前复权 qfq 泄露未来函数，见 CLAUDE.md 回测端约束）。
-   **2026-11 起 qfq 已全面停用**：ETL 不再拉取、`/api/v1` 对 `adjust=qfq` 返回 400、前端不再提供该选项；
-   历史 qfq 行保留只读（不物理删除），下表仅为数据源能力的历史审计记录。
+   **2026-12-27 起 qfq 已彻底停用并删除**：ETL/API/Web/MCP 全部只支持 `bfq`/`hfq`；
+   历史 qfq 数据已备份后物理清理，`bp_qfq_state`/`bp_qfq_anchor` 已删除（见 `ddl/100_drop_qfq.sql`）。
 2. **同复权口径下，各源绝对价仅差一个常数倍**（累计收益率相同）——东财 hfq 用「价格」，腾讯 hfq 用「单位累计净值」，两者日收益率一致、绝对价不同。
 3. 因此多源聚合**绝不混用绝对价**：降级源按「重叠日收盘比值」重锚到主源口径（`_align_fallback_to_base`）；主源整段失败时用库中最后收盘作锚点（`fetch_with_fallback(..., anchor_close, anchor_date)`）缩放降级源。
 4. 聚合链（`AGGREGATE_CHAINS`）：
    - `etf_em → etf_tx`（adjust 由 `extra_params.adjust` 驱动）
    - `cn_index_em → cn_index_sina → cn_index_tx → index_tx`
    - `hk_index_em → hk_index_sina`、`global_index_em → global_index_sina`
-5. 新浪 ETF 无复权，**不纳入 hfq/qfq 聚合链**（只有 etf_em/etf_tx 提供真正复权）。
+5. 新浪 ETF 无复权，**不纳入 hfq 聚合链**（只有 etf_em/etf_tx 提供真正复权）。
 
 ## 汇率（CNY 折算的唯一口径）
 

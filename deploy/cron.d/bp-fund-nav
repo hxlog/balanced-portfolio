@@ -1,0 +1,3 @@
+# 基金风险指标重算（净值抓取已由 bp_etl fund_nav 接管；本文件仅保留风险重算）
+# 每工作日 23:45 用当日已落库净值重算波动/回撤/跟踪误差/信息比率
+45 23 * * 1-5 root cd /opt/balanced-portfolio && flock -n /tmp/bp-bp-fund-nav.lock timeout 1800 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/compute_fund_risk.py >> /var/log/bp-fund-risk.log 2>&1

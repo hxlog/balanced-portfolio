@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Balanced Portfolio · 2026-12-27 设计系统变体（选型页）</title>
+<style>
+  :root {
+    --bg: #ffffff; --subtle: #fafafa; --fg: #171717; --fg-2: #525252; --fg-3: #a1a1aa;
+    --border: rgba(0, 0, 0, .1); --primary: #0284c7; --primary-wash: rgba(2, 132, 199, .08);
+    --font: "Geist", "Inter", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "Geist Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.6 var(--font); }
+  .wrap { max-width: 1200px; margin: 0 auto; padding: 40px 24px 72px; }
+  header h1 { margin: 0; font-size: 30px; font-weight: 600; letter-spacing: -0.025em; }
+  header p { margin: 10px 0 0; color: var(--fg-2); max-width: 76ch; }
+  .meta { margin-top: 8px; font-size: 12px; color: var(--fg-3); }
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin-top: 28px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .card { border: 1px solid var(--border); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; }
+  .card.chosen { border-color: rgba(2, 132, 199, .5); box-shadow: 0 0 0 1px rgba(2, 132, 199, .25); }
+  .shot { display: block; background: var(--subtle); border-bottom: 1px solid var(--border); }
+  .shot img { display: block; width: 100%; height: 280px; object-fit: cover; object-position: top; }
+  .body { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 10px; flex: 1; }
+  .tag { font-family: var(--mono); font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--fg); color: var(--bg); }
+  .tag.chosen { background: var(--primary); color: #fff; }
+  .card h2 { margin: 0; font-size: 17px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .card p { margin: 0; color: var(--fg-2); font-size: 13px; }
+  .kv { display: grid; grid-template-columns: 76px 1fr; gap: 3px 10px; font-size: 12px; margin: 0; }
+  .kv dt { color: var(--fg-3); }
+  .kv dd { margin: 0; color: var(--fg-2); }
+  .open { margin-top: auto; display: inline-flex; align-items: center; justify-content: center; height: 34px; border-radius: 8px; background: var(--primary); color: #fff; font-weight: 500; text-decoration: none; font-size: 13px; }
+  .open.ghost { background: transparent; border: 1px solid var(--border); color: var(--fg); }
+  .notes { margin-top: 32px; padding-top: 20px; border-top: 1px solid var(--border); color: var(--fg-2); font-size: 13px; }
+  .notes h3 { color: var(--fg); font-size: 14px; margin: 0 0 6px; }
+  .notes code { font-family: var(--mono); font-size: 12px; background: var(--subtle); padding: 1px 5px; border-radius: 4px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 12.5px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--fg-3); font-weight: 500; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Balanced Portfolio · 设计系统变体（2026-12-27）</h1>
+    <p>三套变体共享同一份页面结构与示意内容（设计系统 / 指数估值 / 组合），只在 token、排版、圆角与密度上不同。全部遵循用户已选方向：<strong>白底 + sky 蓝主色 + 深色模式，参考 Vercel / OpenAI 的留白、字体层级与克制动效</strong>；首页保持已确认的蓝白布局，不在本变体中改动。</p>
+    <div class="meta">示意数据：页面里的指数 PE、分位、MVI 分数与篮子指标均为设计稿样本，不是线上数据。生成脚本：<code>build.py</code>；共享样式：<code>base.css</code>；交互与示意图表：<code>app.js</code>；截图：<code>shots/</code>。</div>
+  </header>
+
+  <div class="grid">
+    <article class="card chosen">
+      <a class="shot" href="v1-quiet-sky.html" target="_blank"><img src="shots/v1-valuation.png" alt="V1 Quiet Sky 指数估值示意"></a>
+      <div class="body">
+        <h2><span class="tag chosen">V1 · 已选</span> Quiet Sky · 安静天空</h2>
+        <p>在现有 <code>docs/design-system.md</code> 上直接精炼：白底 + sky-600 主色、1px 细线、14px 卡片圆角 / 8px 控件圆角、Geist + Geist Mono、150–300ms 克制动效。分段控件为浅灰轨道 + 白色 chip。</p>
+        <dl class="kv">
+          <dt>主色</dt><dd>#0284C7 · 深色 #38BDF8</dd>
+          <dt>画布</dt><dd>#FFFFFF · 深色 #0A0A0A</dd>
+          <dt>圆角</dt><dd>卡片 14 · 控件 8</dd>
+          <dt>密度</dt><dd>14px 正文，标准工作台</dd>
+          <dt>取舍</dt><dd>与现有站点一脉相承，迁移成本最低，最适合全站统一。</dd>
+        </dl>
+        <a class="open" href="v1-quiet-sky.html" target="_blank">打开 V1 变体 →</a>
+      </div>
+    </article>
+
+    <article class="card">
+      <a class="shot" href="v2-ledger.html" target="_blank"><img src="shots/v2-valuation.png" alt="V2 Ledger 指数估值示意"></a>
+      <div class="body">
+        <h2><span class="tag">V2</span> Ledger · 账本</h2>
+        <p>排版驱动的研究备忘录：面板退化为横线分隔的段落，标题 36px 紧排，页签与分段用 2px 下划线标注当前项，表格更透气。</p>
+        <dl class="kv">
+          <dt>主色</dt><dd>#0369A1 · 深色 #7DD3FC</dd>
+          <dt>画布</dt><dd>#FFFFFF · 深色 #0B0F14</dd>
+          <dt>圆角</dt><dd>卡片 4 · 控件 4</dd>
+          <dt>密度</dt><dd>14.5px 正文，留白更多</dd>
+          <dt>取舍</dt><dd>阅读与讲解体验最好；数据密度低，不适合高频盯盘。</dd>
+        </dl>
+        <a class="open ghost" href="v2-ledger.html" target="_blank">打开 V2 变体 →</a>
+      </div>
+    </article>
+
+    <article class="card">
+      <a class="shot" href="v3-desk.html" target="_blank"><img src="shots/v3-valuation.png" alt="V3 Desk 指数估值示意"></a>
+      <div class="body">
+        <h2><span class="tag">V3</span> Desk · 紧凑工作台</h2>
+        <p>高频盯盘与研究的密度优化：13px 正文、行高 1.45、面板 12–14px 内边距、8px 圆角、更紧凑的表格与徽章；同一套 sky 蓝。</p>
+        <dl class="kv">
+          <dt>主色</dt><dd>#0284C7 · 深色 #38BDF8</dd>
+          <dt>画布</dt><dd>#FFFFFF · 深色 #0A0A0A</dd>
+          <dt>圆角</dt><dd>卡片 8 · 控件 6</dd>
+          <dt>密度</dt><dd>13px 正文，一屏信息最多</dd>
+          <dt>取舍</dt><dd>效率最高，但首次访问的呼吸感与长文可读性较弱。</dd>
+        </dl>
+        <a class="open ghost" href="v3-desk.html" target="_blank">打开 V3 变体 →</a>
+      </div>
+    </article>
+  </div>
+
+  <section class="notes">
+    <h3>选型结论（用户入睡，按已对齐方向自定，晨间可复核）</h3>
+    <p>选 <strong>V1 · Quiet Sky</strong>。理由：① 用户已明确选择「现有设计系统精炼升级（推荐）」——白底 + sky 蓝主色 + 深色，V1 是对 <code>docs/design-system.md</code> 的直接精炼而非换风格；② 现有页面与 <code>web/components/ui/*</code> 的圆角、边框、字号体系与 V1 一致，逐页落地不需要重写组件；③ 之前工作树里意外引入的紫色「原型 C · 组合实验室」配色（<code>chart-theme.ts</code>、<code>DashboardModeGate.tsx</code> 的 <code>.dash-lab</code> 变量覆盖、<code>layout.tsx</code> 选区色）偏离了该方向，已在本次一并回退为 sky 体系。V2 的下划线页签与更大标题、V3 的密度 token 作为可选参考保留。</p>
+    <table>
+      <thead><tr><th>维度</th><th>V1 Quiet Sky（已选）</th><th>V2 Ledger</th><th>V3 Desk</th></tr></thead>
+      <tbody>
+        <tr><td>正文 / 行高</td><td>14px / 1.55</td><td>14.5px / 1.6</td><td>13px / 1.45</td></tr>
+        <tr><td>卡片圆角 / 控件圆角</td><td>14 / 8</td><td>4 / 4</td><td>8 / 6</td></tr>
+        <tr><td>页面标题</td><td>26px / 600</td><td>36px / 600</td><td>22px / 600</td></tr>
+        <tr><td>分段控件态</td><td>浅灰轨道 + 白 chip</td><td>2px 下划线</td><td>浅灰轨道 + 白 chip（更小）</td></tr>
+        <tr><td>面板</td><td>1px 细线卡片</td><td>横线分隔段落</td><td>1px 细线卡片（12–14px 内边距）</td></tr>
+        <tr><td>适配场景</td><td>全站统一（推荐）</td><td>方法论 / 报告阅读</td><td>专业盯盘用户可切换的密度</td></tr>
+      </tbody>
+    </table>
+    <p style="margin-top:12px">落地规范见 <a href="../2026-12-27-design-system-final.md">docs/design/2026-12-27-design-system-final.md</a>。</p>
+  </section>
+</div>
+</body>
+</html>

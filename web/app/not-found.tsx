@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 const QUICK_LINKS = [
   { href: "/", label: "返回首页" },
   { href: "/dashboard", label: "风险平价回测" },
-  { href: "/valuation", label: "指数估值" },
+  { href: "/index-valuation", label: "指数估值" },
   { href: "/methodology", label: "方法论" },
 ];
 

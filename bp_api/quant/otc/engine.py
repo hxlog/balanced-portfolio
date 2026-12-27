@@ -195,9 +195,12 @@ def airbag_payoff(
     notional: float,
     discount: float,
     discrete: bool = True,
+    already_ki: bool = False,
 ) -> np.ndarray:
     st = paths[:, -1]
-    if discrete:
+    if already_ki:
+        touched = np.ones(paths.shape[0], dtype=bool)
+    elif discrete:
         touched = (paths[:, 1:] <= barrier).any(axis=1)
     else:
         touched = (paths.min(axis=1) <= barrier)
@@ -230,12 +233,16 @@ def barrier_payoff(
     ko_obs_idx: "np.ndarray | None" = None,
     ko_rebate_amounts: "np.ndarray | None" = None,
     ko_discounts: "np.ndarray | None" = None,
+    already_touched: bool = False,
+    step_discounts: "np.ndarray | None" = None,
 ) -> np.ndarray:
     """单边障碍期权 payoff。
 
-    - rebate_mode='fixed': 固定货币金额 rebate，沿用离散日度/连续观察并在到期折现；
+    - rebate_mode='fixed': 固定货币金额 rebate；敲出时按首次触碰时点折现(传入 step_discounts 时)，
+      未敲出则到期内在价值折现；
     - rebate_mode='annualized': 对齐 autocallables-pricing/barrier_option_mc.py：
       按 ko_obs_idx 观察敲出，敲出即付 ko_rebate_amounts[i] * ko_discounts[i]（不乘 parti）。
+    - already_touched=True 表示历史已触碰障碍(敲入/敲出由调用方结算)。
     """
     n = paths.shape[0]
     st = paths[:, -1]
@@ -252,7 +259,7 @@ def barrier_payoff(
         )
         payoff = np.zeros(n, dtype=float)
         if inout == InOut.OUT:
-            done = np.zeros(n, dtype=bool)
+            done = np.ones(n, dtype=bool) if already_touched else np.zeros(n, dtype=bool)
             for i, od in enumerate(obs):
                 if od <= 0 or od >= paths.shape[1]:
                     continue
@@ -278,7 +285,7 @@ def barrier_payoff(
             payoff[alive] = parti * intrinsic[alive] / s0 * notional * discount
             return payoff
         else:  # IN + annualized
-            touched = np.zeros(n, dtype=bool)
+            touched = np.ones(n, dtype=bool) if already_touched else np.zeros(n, dtype=bool)
             for od in obs:
                 if od <= 0 or od >= paths.shape[1]:
                     continue
@@ -298,21 +305,45 @@ def barrier_payoff(
             return payoff
 
     monitored = paths[:, 1:] if discrete else paths
-    if updown == UpDown.UP:
+    if already_touched:
+        touched = np.ones(n, dtype=bool)
+    elif updown == UpDown.UP:
         touched = (monitored >= barrier).any(axis=1) if discrete else (monitored.max(axis=1) >= barrier)
     else:
         touched = (monitored <= barrier).any(axis=1) if discrete else (monitored.min(axis=1) <= barrier)
 
+    disc_arr = None
+    if step_discounts is not None:
+        arr = np.asarray(step_discounts, dtype=float)
+        if arr.shape == (paths.shape[1],):
+            disc_arr = arr
+
     payoff = np.zeros(n, dtype=float)
     if inout == InOut.OUT:
         alive = ~touched
-        payoff[alive] = parti * intrinsic[alive] / s0 * notional
-        payoff[touched] = rebate
+        if np.any(alive):
+            payoff[alive] = parti * intrinsic[alive] / s0 * notional * discount
+        if np.any(touched):
+            if disc_arr is not None:
+                if already_touched:
+                    first = np.zeros(n, dtype=int)
+                elif discrete:
+                    hitmask = (paths[:, 1:] >= barrier) if updown == UpDown.UP else (paths[:, 1:] <= barrier)
+                    first = np.argmax(hitmask, axis=1) + 1
+                else:
+                    hitmask = (paths >= barrier) if updown == UpDown.UP else (paths <= barrier)
+                    first = np.argmax(hitmask, axis=1)
+                first = np.clip(first, 0, len(disc_arr) - 1)
+                payoff[touched] = rebate * disc_arr[first[touched]]
+            else:
+                payoff[touched] = rebate * discount
     else:  # IN
-        alive = touched
-        payoff[alive] = parti * intrinsic[alive] / s0 * notional
-        payoff[~touched] = rebate
-    return payoff * discount
+        untouched = ~touched
+        if np.any(touched):
+            payoff[touched] = parti * intrinsic[touched] / s0 * notional * discount
+        if np.any(untouched):
+            payoff[untouched] = rebate * discount
+    return payoff
 
 
 # ---------------------------------------------------------------------------

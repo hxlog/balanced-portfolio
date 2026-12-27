@@ -37,6 +37,12 @@
   --success: #16A34A;
   --warning: #D97706;
   --radius: 0.625rem;
+  /* 分类序列色（与 web/lib/chart-theme.ts palette 前 5 色一致；CSS 侧仅用于权重环/列表等非图表元素） */
+  --chart-1: #0284C7;
+  --chart-2: #16A34A;
+  --chart-3: #D97706;
+  --chart-4: #DC2626;
+  --chart-5: #7C3AED;
 }
 
 .dark {
@@ -66,6 +72,11 @@
   --down: #F87171;
   --success: #4ADE80;
   --warning: #FBBF24;
+  --chart-1: #38BDF8;
+  --chart-2: #4ADE80;
+  --chart-3: #FBBF24;
+  --chart-4: #F87171;
+  --chart-5: #A78BFA;
 }
 
 @theme inline {

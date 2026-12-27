@@ -34,9 +34,17 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 
-from .backtest import _union_calendar, buy_hold_curve, can_rebalance, trade_cost
+from .backtest import (
+    DEFAULT_REBALANCE_BAND,
+    _union_calendar,
+    buy_hold_curve,
+    can_rebalance,
+    rebalance_triggered,
+    trade_cost,
+)
 from .coverage import available_at, effective_min_window, entry_assets, valid_prices, window_bounds
 from .metrics import compute_metrics
+from .stress import compute_stress_windows
 from .optimizer import (
     _regularize_cov,
     _regularize_mean,
@@ -420,6 +428,7 @@ class BasketBacktestResult:
     total_cost: float = 0.0
     fees: dict = field(default_factory=dict)
     daily_costs: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
+    daily_returns: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 def _safe_numeric_dict(d: dict, ndigits: int = 10) -> dict[str, float]:
@@ -466,7 +475,7 @@ def run_basket_backtest(
     method: str,
     lookback: int,
     min_window: int = 60,
-    rebalance_band: float = 0.05,
+    rebalance_band: float = DEFAULT_REBALANCE_BAND,
     risk_free: float = DEFAULT_RISK_FREE,
     risk_budget: Optional[dict[str, float]] = None,
     max_weight: Optional[float] = None,
@@ -526,9 +535,11 @@ def run_basket_backtest(
         min_window = 60
     min_window = effective_min_window(min_window, lookback)
     try:
-        band = max(0.0, float(rebalance_band))
+        band = float(rebalance_band)
     except (TypeError, ValueError):
-        band = 0.05
+        band = DEFAULT_REBALANCE_BAND
+    if np.isfinite(band):
+        band = max(0.0, band)
     commission_rate = max(float(fee_rate or 0.0), 0.0)
     slip_rate = max(float(slippage_rate or 0.0), 0.0)
     stamp_rate = max(float(stamp_duty_rate or 0.0), 0.0)
@@ -670,7 +681,9 @@ def run_basket_backtest(
         dev = float(dev_s.max())
 
         cost_of_day = 0.0
-        if dev > band and can_rebalance(w_actual.values, target.values, real_mask[k]):
+        if rebalance_triggered(w_actual.values, target.values, band) and can_rebalance(
+            w_actual.values, target.values, real_mask[k]
+        ):
             prev = w_actual.copy()
             delta = target - prev
             turnover, cost = trade_cost(delta.values, inception_cost, stamp_rate)
@@ -709,7 +722,9 @@ def run_basket_backtest(
         eq_available = available_assets(k)
         eq_target = equal_target(eq_available).to_numpy() if eq_available else eq_weights
         eq_delta = eq_target - eq_weights
-        if np.max(np.abs(eq_delta)) > band and can_rebalance(eq_weights, eq_target, real_mask[k]):
+        if rebalance_triggered(eq_weights, eq_target, band) and can_rebalance(
+            eq_weights, eq_target, real_mask[k]
+        ):
             _, eq_cost = trade_cost(eq_delta, inception_cost, stamp_rate)
             eq_nav *= 1.0 - eq_cost
             eq_weights = eq_target
@@ -725,9 +740,19 @@ def run_basket_backtest(
         .fillna(0.0)
     )
     daily_costs = pd.Series(cost_list, index=price_dates[k0:], dtype="float64")
+    daily_returns = (
+        returns_df.reindex(nav_df.index)
+        .replace([np.inf, -np.inf], np.nan)
+        .fillna(0.0)
+    )
+    if not daily_returns.empty:
+        daily_returns.iloc[0] = 0.0
 
     nav_series = nav_df["nav"]
     metrics = compute_metrics(nav_series, None, risk_free, trading_days, initial_nav=1.0)
+    metrics["stress_windows"] = compute_stress_windows(
+        daily_weights, daily_returns, nav_series, daily_costs,
+    )
     eq_series = pd.Series(eq_values, index=nav_series.index, name="nav")
     eq_metrics = compute_metrics(eq_series, None, risk_free, trading_days, initial_nav=1.0)
     hold_metrics = compute_metrics(hold_series, None, risk_free, trading_days, initial_nav=1.0)
@@ -773,4 +798,5 @@ def run_basket_backtest(
             "total_cost": float(total_cost),
         },
         daily_costs=daily_costs,
+        daily_returns=daily_returns,
     )

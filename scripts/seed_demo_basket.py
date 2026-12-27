@@ -159,12 +159,17 @@ def ensure_demo_basket(conn) -> dict[str, Any]:
 
 
 def recompute_demo_basket(conn, basket_id: int) -> dict[str, Any]:
-    """服务端重算 latest_result（复用 API 同一实现；失败抛异常、不写库）。"""
+    """服务端重算 latest_result（复用 API 同一实现与服务端 provenance；失败抛异常、不写库）。
+
+    与 POST /api/baskets/{id}/recompute 共用 bp_api.baskets._compute_basket_summary：
+    结果带 generated_by='server' / schema_version=1（列表读接口的信任边界要求），
+    params 含 fee/slippage/stamp_duty 等完整回测参数。
+    """
     # 延迟导入：--no-recompute 场景不需要加载 bp_api 依赖（BP_JWT_SECRET 等）
     from psycopg.types.json import Jsonb  # noqa: PLC0415
 
-    from bp_api.basket import build_latest_result  # noqa: PLC0415
-    from bp_api.repositories import _json_safe, load_price_panel  # noqa: PLC0415
+    from bp_api.baskets import _compute_basket_summary  # noqa: PLC0415
+    from bp_api.repositories import _json_safe  # noqa: PLC0415
 
     with conn.cursor() as cur:
         cur.execute(
@@ -175,27 +180,7 @@ def recompute_demo_basket(conn, basket_id: int) -> dict[str, Any]:
     if row is None:
         raise RuntimeError(f"篮子不存在: {basket_id}")
     method, raw_assets, raw_params = row
-    pairs = [
-        (str(item["symbol"]), str(item["source"]))
-        for item in (raw_assets or [])
-        if isinstance(item, dict) and item.get("symbol") and item.get("source")
-    ]
-    if not pairs:
-        raise RuntimeError("篮子没有有效资产")
-    params = raw_params if isinstance(raw_params, dict) else {}
-
-    def _int(key: str, default: int) -> int:
-        try:
-            return max(2, int(params.get(key, default)))
-        except (TypeError, ValueError):
-            return default
-
-    def _float(key: str, default: float) -> float:
-        try:
-            return float(params.get(key, default))
-        except (TypeError, ValueError):
-            return default
-
+    basket = {"method": method, "assets": raw_assets, "params": raw_params}
     try:
         from bp_api.settings import load_settings  # noqa: PLC0415
 
@@ -205,14 +190,9 @@ def recompute_demo_basket(conn, basket_id: int) -> dict[str, Any]:
     except Exception:  # noqa: BLE001 - 无 JWT 配置的纯 seed 环境退回默认口径
         trading_days, min_window = 244, 60
 
-    panel = load_price_panel(conn, pairs)
-    summary = build_latest_result(
-        panel,
-        method=str(method),
-        lookback_days=_int("lookback_days", 156),
-        rebalance_band=min(1.0, max(0.0, _float("rebalance_band", 0.05))),
-        risk_free=_float("risk_free", 0.0),
-        risk_budget=params.get("risk_budget") if isinstance(params.get("risk_budget"), dict) else None,
+    summary = _compute_basket_summary(
+        conn,
+        basket,
         trading_days=trading_days,
         min_window=min_window,
     )

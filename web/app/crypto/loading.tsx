@@ -1,7 +1,7 @@
 import { LoadingRegion } from "@/components/ui/loading";
 import { Skeleton } from "@/components/ui/skeleton";
 
-/** /crypto loading：对齐页面两段（合约监控 5 卡 + 双 560px 图；BTC 相关性 420px 图）。 */
+/** /crypto loading：对齐当前页面（左侧 ToC + 合约市场 / 全市场 OI / 因子 IC + 宏观相关性）。 */
 export default function CryptoLoading() {
   return (
     <LoadingRegion label="加密货币看板正在加载" className="min-h-screen bg-background text-foreground">
@@ -14,24 +14,31 @@ export default function CryptoLoading() {
           <Skeleton className="h-6 w-24 rounded-full" />
         </div>
 
-        <div className="mt-5">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 min-[1100px]:grid-cols-5">
-            {Array.from({ length: 5 }).map((_, index) => (
-              <Skeleton key={index} className="h-28 rounded-xl" />
-            ))}
+        <div className="mt-6 flex gap-8">
+          <div className="hidden w-44 shrink-0 lg:block">
+            <Skeleton className="h-48 rounded-lg" />
           </div>
-          <div className="mt-4 grid grid-cols-1 gap-4 min-[1100px]:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
-            <Skeleton className="h-[560px] rounded-xl" />
-            <Skeleton className="h-[560px] rounded-xl" />
+          <div className="min-w-0 flex-1 space-y-10">
+            <div className="space-y-4">
+              <Skeleton className="h-7 w-56" />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                {Array.from({ length: 4 }).map((_, index) => (
+                  <Skeleton key={index} className="h-24 rounded-xl" />
+                ))}
+              </div>
+              <Skeleton className="h-[380px] rounded-xl" />
+              <Skeleton className="h-[260px] rounded-xl" />
+            </div>
+            <div className="space-y-4">
+              <Skeleton className="h-7 w-52" />
+              <Skeleton className="h-[340px] rounded-xl" />
+              <Skeleton className="h-[220px] rounded-xl" />
+            </div>
+            <div className="space-y-4 border-t border-border pt-6">
+              <Skeleton className="h-7 w-40" />
+              <Skeleton className="h-[420px] rounded-xl" />
+            </div>
           </div>
-        </div>
-
-        <div className="mt-10 border-t border-border pt-6">
-          <div className="mb-3 space-y-2">
-            <Skeleton className="h-6 w-32" />
-            <Skeleton className="h-3 w-64" />
-          </div>
-          <Skeleton className="h-[420px] rounded-xl" />
         </div>
       </div>
     </LoadingRegion>

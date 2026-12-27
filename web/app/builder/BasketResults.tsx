@@ -19,7 +19,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { formatDateCN } from "@/lib/asset-range";
-import { getChartTheme, withAlpha } from "@/lib/chart-theme";
+import { getChartTheme, withAlpha, type ChartTheme } from "@/lib/chart-theme";
+import {
+  stressWindowsFromMetrics,
+  type BasketStressWindow,
+} from "@/lib/basket-latest-result";
 import {
   basketNavLegend,
   basketNavSeriesFlags,
@@ -48,7 +52,283 @@ export function BasketErrorPanel({ message }: { message: string }) {
 }
 
 function Pulse({ className }: { className?: string }) {
-  return <div className={cn("animate-pulse rounded-md bg-muted", className)} />;
+  return <div className={cn("animate-pulse rounded-md bg-muted/70", className)} />;
+}
+
+function hasFinite(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function resolveAssetName(
+  symbol: string,
+  nameByKey: ReadonlyMap<string, string>,
+): string {
+  const direct = nameByKey.get(symbol);
+  if (direct) return direct;
+  const base = symbol.includes("@") ? symbol.split("@")[0] : symbol;
+  const prefixed = nameByKey.get(base);
+  if (prefixed) return prefixed;
+  for (const [key, value] of nameByKey) {
+    if (key === base || key.startsWith(`${base}@`)) return value;
+  }
+  return symbol;
+}
+
+function SignedBar({
+  value,
+  maxAbs,
+  upColor,
+  downColor,
+}: {
+  value: number;
+  maxAbs: number;
+  upColor: string;
+  downColor: string;
+}) {
+  const width = maxAbs > 0 ? Math.min(50, (Math.abs(value) / maxAbs) * 50) : 0;
+  const safeWidth = width > 0 ? Math.max(width, 0.6) : 0;
+  const color = value > 0 ? upColor : value < 0 ? downColor : "transparent";
+  return (
+    <div
+      className="relative h-2 overflow-hidden rounded-full bg-muted/70"
+      aria-hidden="true"
+    >
+      <div className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-border" />
+      {safeWidth > 0 ? (
+        <div
+          className="absolute inset-y-0 rounded-full"
+          style={
+            value >= 0
+              ? { left: "50%", width: `${safeWidth}%`, backgroundColor: color }
+              : { right: "50%", width: `${safeWidth}%`, backgroundColor: color }
+          }
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function StressBarRow({
+  label,
+  code,
+  value,
+  maxAbs,
+  upColor,
+  downColor,
+  emphasis = false,
+}: {
+  label: string;
+  code?: string;
+  value: number;
+  maxAbs: number;
+  upColor: string;
+  downColor: string;
+  emphasis?: boolean;
+}) {
+  return (
+    <div className="space-y-1">
+      <div className="flex items-baseline justify-between gap-2 text-xs">
+        <span
+          className={cn(
+            "min-w-0 truncate",
+            emphasis ? "font-medium text-foreground" : "text-muted-foreground",
+          )}
+          title={label}
+        >
+          {label}
+          {code ? (
+            <span className="ml-1.5 font-mono text-[10px] text-muted-foreground/80">
+              {code}
+            </span>
+          ) : null}
+        </span>
+        <span
+          className={cn(
+            "shrink-0 font-mono tabular-nums",
+            value > 0
+              ? "text-up"
+              : value < 0
+                ? "text-down"
+                : "text-muted-foreground",
+            emphasis && "font-medium",
+          )}
+        >
+          {formatSignedPct(value / 100, 2)}
+        </span>
+      </div>
+      <SignedBar
+        value={value}
+        maxAbs={maxAbs}
+        upColor={upColor}
+        downColor={downColor}
+      />
+    </div>
+  );
+}
+
+function BasketStressAttribution({
+  windows,
+  nameByKey,
+  theme,
+}: {
+  windows: BasketStressWindow[];
+  nameByKey: ReadonlyMap<string, string>;
+  theme: ChartTheme;
+}) {
+  return (
+    <div className="grid gap-4 lg:grid-cols-2">
+      {windows.map((window, index) => {
+        const sorted = [...window.contributions].sort(
+          (a, b) => Math.abs(b.contribution_pct) - Math.abs(a.contribution_pct),
+        );
+        const visible = sorted.length > 6 ? sorted.slice(0, 6) : sorted;
+        const rest = sorted.length > 6 ? sorted.slice(6) : [];
+        const assetSum = sorted.reduce(
+          (sum, row) => sum + row.contribution_pct,
+          0,
+        );
+        const fee = window.fee_pct;
+        const residual = window.residual_pct;
+        const total = assetSum + (fee ?? 0) + (residual ?? 0);
+        const maxAbs = Math.max(
+          0.01,
+          ...sorted.map((row) => Math.abs(row.contribution_pct)),
+          Math.abs(fee ?? 0),
+          Math.abs(residual ?? 0),
+        );
+        const dateRange =
+          window.start_date || window.end_date
+            ? `${window.start_date || "—"} ~ ${window.end_date || "—"}`
+            : null;
+        const renderRows = (rows: typeof sorted) =>
+          rows.map((row, rowIndex) => {
+            const label = resolveAssetName(row.symbol, nameByKey);
+            return (
+              <StressBarRow
+                key={`${row.symbol}-${rowIndex}`}
+                label={label}
+                code={label !== row.symbol ? row.symbol : undefined}
+                value={row.contribution_pct}
+                maxAbs={maxAbs}
+                upColor={theme.up}
+                downColor={theme.down}
+              />
+            );
+          });
+        return (
+          <section
+            key={`${window.label}-${window.start_date}-${index}`}
+            className="rounded-xl border border-border/80 bg-background/70 p-4"
+            aria-label={`压力窗口 ${window.label}`}
+          >
+            <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h3
+                  className="truncate text-sm font-semibold tracking-tight"
+                  title={window.label}
+                >
+                  {window.label}
+                </h3>
+                {dateRange ? (
+                  <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                    {dateRange}
+                  </p>
+                ) : null}
+              </div>
+              <div className="shrink-0 text-right">
+                <div className="text-[11px] text-muted-foreground">区间收益</div>
+                <div
+                  className={cn(
+                    "font-mono text-sm font-semibold tabular-nums",
+                    window.return_pct == null
+                      ? "text-muted-foreground"
+                      : window.return_pct > 0
+                        ? "text-up"
+                        : window.return_pct < 0
+                          ? "text-down"
+                          : "",
+                  )}
+                >
+                  {window.return_pct == null
+                    ? "—"
+                    : formatSignedPct(window.return_pct / 100, 2)}
+                </div>
+              </div>
+            </div>
+            {visible.length > 0 ? (
+              <div className="space-y-2.5">{renderRows(visible)}</div>
+            ) : (
+              <p className="rounded-lg border border-dashed border-border px-3 py-3 text-xs text-muted-foreground">
+                该窗口未返回逐项资产贡献。
+              </p>
+            )}
+            {rest.length > 0 ? (
+              <details className="mt-2 rounded-lg border border-border/70 bg-card/60 px-3 py-2">
+                <summary className="cursor-pointer select-none text-xs text-muted-foreground">
+                  其余 {rest.length} 项
+                  <span className="ml-1 font-mono tabular-nums">
+                    （合计{" "}
+                    {formatSignedPct(
+                      rest.reduce(
+                        (sum, row) => sum + row.contribution_pct,
+                        0,
+                      ) / 100,
+                      2,
+                    )}
+                    ）
+                  </span>
+                </summary>
+                <div className="mt-2.5 space-y-2.5">{renderRows(rest)}</div>
+              </details>
+            ) : null}
+            <div className="mt-4 space-y-2 border-t border-border/70 pt-3">
+              <StressBarRow
+                label="资产贡献合计"
+                value={assetSum}
+                maxAbs={maxAbs}
+                upColor={theme.up}
+                downColor={theme.down}
+                emphasis
+              />
+              {fee != null ? (
+                <StressBarRow
+                  label="费用贡献"
+                  value={fee}
+                  maxAbs={maxAbs}
+                  upColor={theme.up}
+                  downColor={theme.down}
+                />
+              ) : null}
+              {residual != null ? (
+                <StressBarRow
+                  label="残差"
+                  value={residual}
+                  maxAbs={maxAbs}
+                  upColor={theme.up}
+                  downColor={theme.down}
+                />
+              ) : null}
+              <div className="border-t border-border/70 pt-2">
+                <StressBarRow
+                  label="合计"
+                  value={total}
+                  maxAbs={maxAbs}
+                  upColor={theme.up}
+                  downColor={theme.down}
+                  emphasis
+                />
+              </div>
+              {fee == null || residual == null ? (
+                <p className="text-[11px] text-muted-foreground">
+                  部分分项未返回，合计仅包含已返回项。
+                </p>
+              ) : null}
+            </div>
+          </section>
+        );
+      })}
+    </div>
+  );
 }
 
 export function BasketResults({
@@ -263,15 +543,19 @@ export function BasketResults({
         fees.slippage_rate,
         2,
       )} · 卖出印花税 ${formatPct(fees.stamp_duty_rate, 2)}`
-    : "佣金 0.03% · 滑点 0.10% · 卖出印花税 0.10%";
+    : null;
+  const stressWindows = useMemo(
+    () => stressWindowsFromMetrics(backtest?.metrics),
+    [backtest],
+  );
 
   return (
     <div className="space-y-6">
-      <Card>
+      <Card className="border-border/80">
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <CardTitle className="text-base">目标权重</CardTitle>
+              <CardTitle className="text-base tracking-tight">目标权重</CardTitle>
               <CardDescription>
                 {methodShort} · {activeRows.length} 项有效 / {assetCount} 项资产
               </CardDescription>
@@ -358,18 +642,37 @@ export function BasketResults({
         <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base font-semibold">组合诊断</h2>
-              <Badge
-                variant="outline"
-                className="border-primary/40 bg-primary/5 font-normal text-primary"
-              >
-                扣费后
-              </Badge>
+              <h2 className="text-base font-semibold tracking-tight">组合诊断</h2>
+              {backtest ? (
+                fees ? (
+                  <Badge
+                    variant="outline"
+                    className="border-primary/40 bg-primary/5 font-normal text-primary"
+                  >
+                    扣费后
+                  </Badge>
+                ) : (
+                  <Badge
+                    variant="outline"
+                    className="border-warning/40 bg-warning/5 font-normal text-warning"
+                  >
+                    费用明细未返回
+                  </Badge>
+                )
+              ) : null}
             </div>
             <p className="mt-0.5 text-xs text-muted-foreground">
               {backtest
-                ? `最近一次回测 · ${backtest.n_obs} 个交易日 · ${feeSummary}`
-                : "运行回测后生成（净值与指标均为扣费后口径）"}
+                ? [
+                    "最近一次回测",
+                    hasFinite(backtest.n_obs)
+                      ? `${backtest.n_obs} 个交易日`
+                      : null,
+                    feeSummary ?? "费用参数未返回",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : "运行回测后生成；未返回的指标以 — 表示"}
             </p>
           </div>
         </div>
@@ -389,9 +692,15 @@ export function BasketResults({
                   <DiagnosticCard
                     label="年化收益"
                     value={backtest ? formatSignedPct(backtest.annualized_return) : "—"}
-                    caption={backtest ? "扣费后 · 年化" : "等待回测"}
+                    caption={
+                      !backtest
+                        ? "尚未回测"
+                        : hasFinite(backtest.annualized_return)
+                          ? "扣费后 · 年化"
+                          : "本次结果未返回"
+                    }
                     tone={
-                      backtest
+                      backtest && hasFinite(backtest.annualized_return)
                         ? backtest.annualized_return > 0
                           ? "up"
                           : backtest.annualized_return < 0
@@ -403,57 +712,110 @@ export function BasketResults({
                   <DiagnosticCard
                     label="最大回撤"
                     value={backtest ? formatPct(backtest.max_drawdown) : "—"}
-                    caption={backtest ? "扣费后 · 区间峰值回撤" : "等待回测"}
+                    caption={
+                      !backtest
+                        ? "尚未回测"
+                        : hasFinite(backtest.max_drawdown)
+                          ? "扣费后 · 区间峰值回撤"
+                          : "本次结果未返回"
+                    }
                     tone={
-                      backtest && backtest.max_drawdown < 0 ? "down" : "neutral"
+                      backtest &&
+                      hasFinite(backtest.max_drawdown) &&
+                      backtest.max_drawdown < 0
+                        ? "down"
+                        : "neutral"
                     }
                   />
                   <DiagnosticCard
                     label="年化换手"
                     value={backtest ? formatPct(backtest.turnover) : "—"}
-                    caption={backtest ? "双边 · 扣费后净值口径" : "等待回测"}
+                    caption={
+                      !backtest
+                        ? "尚未回测"
+                        : hasFinite(backtest.turnover)
+                          ? "双边 · 扣费后净值口径"
+                          : "本次结果未返回"
+                    }
                   />
                   <DiagnosticCard
                     label="交易日数量"
-                    value={backtest ? `${backtest.n_obs} 日` : "—"}
-                    caption={backtest ? "回测区间交易日" : "等待回测"}
+                    value={
+                      backtest && hasFinite(backtest.n_obs)
+                        ? `${backtest.n_obs} 日`
+                        : "—"
+                    }
+                    caption={
+                      !backtest
+                        ? "尚未回测"
+                        : hasFinite(backtest.n_obs)
+                          ? "回测区间交易日"
+                          : "本次结果未返回"
+                    }
                   />
                   <DiagnosticCard
                     label="Sharpe"
                     value={backtest ? formatRatio(backtest.sharpe) : "—"}
-                    caption={backtest ? "扣费后 · 年化风险调整" : "等待回测"}
+                    caption={
+                      !backtest
+                        ? "尚未回测"
+                        : hasFinite(backtest.sharpe)
+                          ? "扣费后 · 年化风险调整"
+                          : "本次结果未返回"
+                    }
                   />
                   <DiagnosticCard
                     label="Sortino"
                     value={
                       backtest ? formatRatio(backtest.sortino ?? null) : "—"
                     }
-                    caption={backtest ? "扣费后 · 下行风险调整" : "等待回测"}
+                    caption={
+                      !backtest
+                        ? "尚未回测"
+                        : hasFinite(backtest.sortino)
+                          ? "扣费后 · 下行风险调整"
+                          : "本次结果未返回"
+                    }
                   />
                   <DiagnosticCard
                     label="Calmar"
                     value={backtest ? formatRatio(backtest.calmar ?? null) : "—"}
-                    caption={backtest ? "扣费后 · 年化收益/最大回撤" : "等待回测"}
+                    caption={
+                      !backtest
+                        ? "尚未回测"
+                        : hasFinite(backtest.calmar)
+                          ? "扣费后 · 年化收益/最大回撤"
+                          : "本次结果未返回"
+                    }
                   />
                 </>
               )}
         </div>
       </div>
 
-      <Card>
+      <Card className="border-border/80">
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <CardTitle className="text-base">回测净值</CardTitle>
+              <CardTitle className="text-base tracking-tight">回测净值</CardTitle>
               <CardDescription>
                 {backtest
-                  ? `偏离带 ${formatPct(bandPct / 100, 1)} · ${backtest.rebalance_count} 次调仓 · 有效起点 ${
-                      formatDateCN(backtest.effective_start) ?? "—"
-                    } · 扣费后（${feeSummary}）`
+                  ? [
+                      `偏离带 ${formatPct(bandPct / 100, 2)}`,
+                      hasFinite(backtest.rebalance_count)
+                        ? `${backtest.rebalance_count} 次调仓`
+                        : null,
+                      `有效起点 ${formatDateCN(backtest.effective_start) ?? "—"}`,
+                      feeSummary
+                        ? `扣费后（${feeSummary}）`
+                        : "费用明细未返回",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")
                   : `任一资产偏离目标超过 ${formatPct(
                       bandPct / 100,
-                      1,
-                    )} 时整体再平衡 · 扣费后（${feeSummary}）`}
+                      2,
+                    )} 时整体再平衡；运行回测后展示净值与费用明细`}
               </CardDescription>
             </div>
             <div className="flex items-center gap-2">
@@ -476,7 +838,17 @@ export function BasketResults({
           {backtestError ? (
             <BasketErrorPanel message={backtestError} />
           ) : backtestLoading && !backtest ? (
-            <Pulse className="h-[320px] w-full" />
+            <div className="space-y-3" aria-busy="true">
+              <Pulse className="h-[260px] w-full sm:h-[320px]" />
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {Array.from({ length: 4 }).map((_, index) => (
+                  <div key={index} className="space-y-2">
+                    <Pulse className="h-3 w-16" />
+                    <Pulse className="h-5 w-20" />
+                  </div>
+                ))}
+              </div>
+            </div>
           ) : !backtest ? (
             <div className="flex h-[240px] flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-bg-subtle/40 text-center">
               <p className="text-sm text-muted-foreground">
@@ -488,12 +860,14 @@ export function BasketResults({
             </div>
           ) : (
             <>
-              <EChart
-                option={navOption}
-                style={{ height: 330, width: "100%" }}
-                onEvents={clickEvents}
-              />
-              <p className="mt-1 text-[11px] text-muted-foreground">
+              <div className="h-[280px] w-full sm:h-[340px]">
+                <EChart
+                  option={navOption}
+                  style={{ height: "100%", width: "100%" }}
+                  onEvents={clickEvents}
+                />
+              </div>
+              <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
                 实线=篮子净值（{methodShort}，扣费后）
                 {navSeries.equalWeight ? " · 虚线=等权净值" : null}
                 {navSeries.rebalance ? (
@@ -525,15 +899,48 @@ export function BasketResults({
                   label="年化换手（扣费后）"
                   value={formatPct(backtest.turnover)}
                 />
-                <MiniStat label="交易日数量" value={`${backtest.n_obs} 日`} />
+                <MiniStat
+                  label="交易日数量"
+                  value={
+                    hasFinite(backtest.n_obs) ? `${backtest.n_obs} 日` : "—"
+                  }
+                />
               </div>
             </>
           )}
         </CardContent>
       </Card>
 
+      <Card className="border-border/80">
+        <CardHeader>
+          <div>
+            <CardTitle className="text-base tracking-tight">情景压力归因</CardTitle>
+            <CardDescription>
+              读取 metrics.stress_windows：按历史压力窗口的当时持仓拆解收益，分项为百分点贡献，正负号表示方向。
+            </CardDescription>
+          </div>
+        </CardHeader>
+        <CardContent>
+          {!backtest ? (
+            <div className="rounded-lg border border-dashed border-border bg-bg-subtle/40 px-4 py-8 text-center text-sm text-muted-foreground">
+              运行回测后查看历史压力窗口的逐项贡献与合计
+            </div>
+          ) : stressWindows.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-border bg-bg-subtle/40 px-4 py-8 text-center text-sm text-muted-foreground">
+              本次结果未返回情景压力归因（metrics.stress_windows）
+            </div>
+          ) : (
+            <BasketStressAttribution
+              windows={stressWindows}
+              nameByKey={nameByKey}
+              theme={theme}
+            />
+          )}
+        </CardContent>
+      </Card>
+
       <Dialog open={rebalanceDetail != null} onOpenChange={(open) => { if (!open) setRebalanceDetail(null); }}>
-        <DialogContent className="max-w-2xl">
+        <DialogContent className="max-h-[85vh] w-[calc(100vw-2rem)] max-w-2xl overflow-hidden">
           <DialogHeader>
             <DialogTitle>调仓明细 · {rebalanceDetail?.trade_date ?? ""}</DialogTitle>
             <DialogDescription>
@@ -542,7 +949,7 @@ export function BasketResults({
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-[52vh] overflow-auto">
-            <table className="w-full border-collapse text-xs">
+            <table className="w-full min-w-[520px] border-collapse text-xs">
               <thead className="sticky top-0 bg-background">
                 <tr className="border-b border-border text-muted-foreground">
                   <th className="py-1.5 text-left font-medium">资产</th>
@@ -575,7 +982,7 @@ export function BasketResults({
           <div className="border-t border-border pt-3">
             <p className="mb-1 text-xs font-medium">最新一期权重</p>
             <div className="max-h-40 overflow-auto">
-              <table className="w-full border-collapse text-xs">
+              <table className="w-full min-w-[240px] border-collapse text-xs">
                 <tbody>
                   {sortedLatestWeights.map((row) => (
                     <tr key={row.key ?? row.name} className="border-b border-border/40 last:border-0">
@@ -605,7 +1012,7 @@ function DiagnosticCard({
   tone?: "up" | "down" | "neutral";
 }) {
   return (
-    <Card>
+    <Card className="border-border/80 bg-gradient-to-br from-card to-primary/5">
       <CardContent className="p-4">
         <div className="text-xs text-muted-foreground">{label}</div>
         <div

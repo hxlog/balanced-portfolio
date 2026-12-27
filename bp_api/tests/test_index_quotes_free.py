@@ -570,3 +570,281 @@ def test_postprocess_failure_does_not_raise(monkeypatch: pytest.MonkeyPatch) -> 
         [iqf.SymbolOutcome("000300", "SH", "covered", latest_date=TARGET, rows=1)],
     )
     assert summary["health_rows"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 港股公众假期：2026-12-25 港股休市（A 股交易日）不得把港股指数算作缺失/stale
+# ---------------------------------------------------------------------------
+HK_CHRISTMAS = date(2026, 12, 25)
+HK_EVE = date(2026, 12, 24)
+
+
+def test_hk_holiday_run_uses_hk_expected_date_and_skips_covered(monkeypatch: pytest.MonkeyPatch) -> None:
+    universe = [iqf.IndexMeta("000300", "SH"), iqf.IndexMeta("HSI", "HK")]
+    writes: list = []
+    _wire_run(monkeypatch, universe, {}, writes)
+    monkeypatch.setattr(
+        iqf, "load_last_dates", lambda conn, adjust, **kw: {"000300": HK_CHRISTMAS, "HSI": HK_EVE}
+    )
+    monkeypatch.setattr(
+        iqf, "_load_recent_trading_days",
+        lambda conn, end, limit=120: [HK_CHRISTMAS, HK_EVE, date(2026, 12, 23)],
+    )
+    seen_targets: dict = {}
+    monkeypatch.setattr(
+        iqf, "count_covered_targets",
+        lambda conn, symbols, adjust, targets: seen_targets.update(targets) or len(symbols),
+    )
+    result = iqf.run(
+        target_date=HK_CHRISTMAS,
+        now=datetime(2026, 12, 27, 17, 0, tzinfo=CN),
+        conn_factory=lambda: object(),
+        fetchers={}, writer=lambda conn, rows: len(rows), sleep_seconds=0,
+    )
+    assert result["missing"] == []
+    assert result["skipped"] == 2
+    assert seen_targets == {"000300": HK_CHRISTMAS, "HSI": HK_EVE}
+    assert result["coverage"] == pytest.approx(1.0)
+
+
+def test_hk_holiday_run_fetches_hk_only_through_hk_expected_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    universe = [iqf.IndexMeta("HSI", "HK")]
+    fetcher = _FakeFetcher([_bar(HK_EVE, 20000.0)])
+    fetchers = {"hk_index_tx": fetcher}
+    writes: list = []
+    _wire_run(monkeypatch, universe, fetchers, writes)
+    monkeypatch.setattr(iqf, "load_last_dates", lambda conn, adjust, **kw: {"HSI": date(2026, 12, 21)})
+    monkeypatch.setattr(
+        iqf, "_load_recent_trading_days",
+        lambda conn, end, limit=120: [HK_CHRISTMAS, HK_EVE, date(2026, 12, 23)],
+    )
+    monkeypatch.setattr(
+        iqf, "count_covered_targets", lambda conn, symbols, adjust, targets: len(symbols)
+    )
+    result = iqf.run(
+        target_date=HK_CHRISTMAS,
+        now=datetime(2026, 12, 27, 17, 0, tzinfo=CN),
+        conn_factory=lambda: object(),
+        fetchers=fetchers, writer=lambda conn, rows: writes.append(rows) or len(rows),
+        sleep_seconds=0,
+    )
+    assert fetcher.calls == [("HSI", "HK", date(2026, 12, 22), HK_EVE)]
+    assert result["covered"] == 1 and result["missing"] == []
+
+
+def test_quote_health_rows_hk_holiday_expected_date() -> None:
+    universe = [iqf.IndexMeta("000300", "SH"), iqf.IndexMeta("HSI", "HK")]
+    trading_days = [date(2026, 12, 23), HK_EVE, HK_CHRISTMAS]
+    rows = iqf._quote_health_rows(universe, {"000300": HK_CHRISTMAS, "HSI": HK_EVE}, HK_CHRISTMAS, trading_days)
+    by_symbol = {row["symbol"]: row for row in rows}
+    assert by_symbol["000300"]["expected_trade_date"] == HK_CHRISTMAS
+    assert by_symbol["000300"]["status"] == "ok"
+    assert by_symbol["HSI"]["expected_trade_date"] == HK_EVE
+    assert by_symbol["HSI"]["status"] == "ok"
+    assert by_symbol["HSI"]["lag_trading_days"] == 0
+
+
+def test_fetch_eastmoney_uses_relay_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    """服务器直连 push2his 被拒：配置 BP_ETL_RELAY_SG 后 EM 兜底经 relay，否则直连。"""
+    calls: list[dict] = []
+
+    def fake_get_json(url, params, *, timeout=20.0, proxies=None):
+        calls.append({"url": url, "proxies": proxies})
+        return {"data": {"klines": ["2026-12-25,1,2,3,0.5,10,100,1"]}}
+
+    monkeypatch.setattr(iqf, "_http_get_json", fake_get_json)
+    monkeypatch.setenv("BP_ETL_RELAY_SG", "http://127.0.0.1:10809")
+    bars = iqf.fetch_eastmoney("930641", "CSI", date(2026, 12, 24), date(2026, 12, 25))
+    assert bars and calls[0]["proxies"] == {
+        "http": "http://127.0.0.1:10809", "https": "http://127.0.0.1:10809",
+    }
+    monkeypatch.delenv("BP_ETL_RELAY_SG")
+    monkeypatch.delenv("BP_HTTP_PROXY", raising=False)
+    calls.clear()
+    iqf.fetch_eastmoney("930641", "CSI", date(2026, 12, 24), date(2026, 12, 25))
+    assert calls[0]["proxies"] is None
+
+
+def test_run_circuits_conn_failed_source_within_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """EM 直连连接级失败一次即熔断本轮；普通源连续 5 次才熔断。"""
+    universe = [iqf.IndexMeta(f"{930000 + i}", "CSI") for i in range(10)]
+    em_calls: list[str] = []
+    oss_calls: list[str] = []
+
+    def csindex(symbol, market, start, end):
+        return []  # 官方源尚未发布该日 → 落到 oss → 再落到 EM
+
+    def oss(symbol, market, start, end):
+        oss_calls.append(symbol)
+        raise iqf.SourceError("Timeout: read timed out")
+
+    def em(symbol, market, start, end):
+        em_calls.append(symbol)
+        raise iqf.SourceError("ConnectionError: Failed to perform")
+
+    fetchers = {"csindex_perf": csindex, "csindex_oss": oss, "cn_index_em": em}
+    writes: list = []
+    _wire_run(monkeypatch, universe, fetchers, writes)
+    result = iqf.run(
+        target_date=TARGET, now=datetime(2026, 11, 27, 16, 0, tzinfo=CN),
+        conn_factory=lambda: object(), fetchers=fetchers,
+        writer=lambda conn, rows: len(rows), sleep_seconds=0,
+    )
+    assert len(em_calls) == iqf.EM_SOURCE_CIRCUIT_THRESHOLD == 1
+    assert len(oss_calls) == iqf.SOURCE_CIRCUIT_THRESHOLD
+    assert result["circuit_open"] == ["cn_index_em", "csindex_oss"]
+    assert result["missing_total"] == 10
+
+
+def test_is_conn_failure_matches_requests_and_urllib_5xx() -> None:
+    assert iqf._is_conn_failure(iqf.SourceError("HTTPError: 501 Server Error: Not Implemented for url: x"))
+    assert iqf._is_conn_failure(iqf.SourceError("ConnectionError: Failed to perform"))
+    assert iqf._is_conn_failure(iqf.SourceError("Timeout: timed out"))
+    assert not iqf._is_conn_failure(iqf.SourceError("HTTPError: 403 Forbidden"))
+    assert not iqf._is_conn_failure(iqf.SourceError("no_sina_prefix"))
+    assert not iqf._is_conn_failure(iqf.SourceError("oss_perf_empty"))
+
+
+def test_expected_hk_target_and_lag_use_hk_calendar() -> None:
+    """12-25 圣诞：期望日 12-24；12-24→12-28 港股 lag=1（12-25 不计）。"""
+    assert iqf._expected_hk_target(date(2026, 12, 25), []) == date(2026, 12, 24)
+    assert iqf._expected_hk_target(date(2026, 12, 27), []) == date(2026, 12, 24)
+    assert iqf._expected_hk_target(date(2026, 12, 28), []) == date(2026, 12, 28)
+    rows = iqf._quote_health_rows(
+        [iqf.IndexMeta("HSI", "HK"), iqf.IndexMeta("000300", "SH")],
+        {"HSI": date(2026, 12, 24), "000300": date(2026, 12, 25)},
+        date(2026, 12, 28),
+        [date(2026, 12, 23), date(2026, 12, 24), date(2026, 12, 25), date(2026, 12, 28)],
+    )
+    by = {r["symbol"]: r for r in rows}
+    assert by["HSI"]["lag_trading_days"] == 1
+    assert by["HSI"]["expected_trade_date"] == date(2026, 12, 28)
+    assert by["000300"]["lag_trading_days"] == 1
+
+
+def test_run_hk_only_uses_hk_calendar_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """--markets HK 在 A 股休市而港股开市的日子（2026-10-05）目标日 = 10-05。"""
+    universe = [iqf.IndexMeta("HSI", "HK")]
+    fetcher = _FakeFetcher([_bar(date(2026, 10, 5), 25000.0)])
+    fetchers = {"hk_index_tx": fetcher}
+    writes: list = []
+    _wire_run(monkeypatch, universe, fetchers, writes)
+    monkeypatch.setattr(iqf, "load_last_dates", lambda conn, adjust, **kw: {"HSI": date(2026, 9, 30)})
+    monkeypatch.setattr(iqf, "_load_recent_trading_days", lambda conn, end, limit=120: [date(2026, 9, 30)])
+    monkeypatch.setattr(iqf, "count_covered_targets", lambda conn, symbols, adjust, targets: len(symbols))
+    result = iqf.run(
+        markets=["HK"],
+        now=datetime(2026, 10, 5, 17, 0, tzinfo=CN),
+        conn_factory=lambda: object(), fetchers=fetchers,
+        writer=lambda conn, rows: writes.append(rows) or len(rows), sleep_seconds=0,
+    )
+    assert result["target_date"] == "2026-10-05"
+    assert result["covered"] == 1
+
+
+def test_index_slo_coverage_uses_free_coverable_t1_denominator() -> None:
+    class _Cur:
+        def __init__(self):
+            self.rows = [(428,), (date(2026, 12, 24),), (426,)]
+            self.sqls: list[str] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self.sqls.append(sql)
+
+        def fetchone(self):
+            return self.rows.pop(0)
+
+    class _Conn:
+        def __init__(self):
+            self.cur = _Cur()
+
+        def cursor(self):
+            return self.cur
+
+    conn = _Conn()
+    slo = iqf._index_slo_coverage(conn, date(2026, 12, 25))
+    assert slo == {"covered": 426, "total": 428, "ratio": 0.9953, "prev_expected": "2026-12-24"}
+    assert "NOT LIKE '%%_em'" in conn.cur.sqls[0] and "NOT LIKE '%%_em'" in conn.cur.sqls[2]
+    assert "bp_trading_calendar" in conn.cur.sqls[1]
+
+
+def test_record_freshness_prefers_slo_ratio(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bp_api import freshness as freshness_mod
+
+    seen: list = []
+    monkeypatch.setattr(
+        freshness_mod, "record_freshness_standalone",
+        lambda key, target, **kw: seen.append((key, target, kw)),
+    )
+    iqf._record_freshness(
+        TARGET,
+        {"coverage": 0.9153, "universe": 484, "db_covered": 443,
+         "slo": {"covered": 426, "total": 428, "ratio": 0.9953}},
+    )
+    key, target, kw = seen[0]
+    assert key == "index_quotes" and target == TARGET
+    assert kw["status"] == "ok" and kw["meta"]["ratio"] == pytest.approx(0.9953)
+    assert kw["meta"]["covered"] == 426 and kw["meta"]["total"] == 428
+    assert kw["meta"]["same_day_coverage"] == pytest.approx(0.9153)
+
+
+def test_csindex_perf_drops_weekend_bogus_rows() -> None:
+    """中证 index-perf 对周末 startDate 会回一行以该日期标注、值=最近交易日的伪数据。"""
+    payload = {"data": [
+        {"tradeDate": "20261218", "open": 1, "high": 2, "low": 0.5, "close": 1.5},
+        {"tradeDate": "20261219", "open": 1, "high": 2, "low": 0.5, "close": 1.5},  # Sat 伪行
+        {"tradeDate": "20261221", "open": 1, "high": 2, "low": 0.5, "close": 1.6},
+    ]}
+    bars = iqf.parse_csindex_perf(payload)
+    assert [b["trade_date"] for b in bars] == [date(2026, 12, 18), date(2026, 12, 21)]
+
+
+def test_name_compatible_guards_code_collision() -> None:
+    assert iqf.name_compatible("湾创100(CNI)", "中华半导体芯片全收益") is False
+    assert iqf.name_compatible("湾创100指数(CNI)", "中华半导体芯片指数") is False
+    assert iqf.name_compatible("沪深300", "沪深300") is True
+    assert iqf.name_compatible("上证50指数", "上证50") is True
+    # 真实存在的简称/全称差异必须放行（280 个 csindex_perf 符号全量核对 0 误杀）
+    assert iqf.name_compatible("科创50", "上证科创板50成份指数") is True
+    assert iqf.name_compatible("中证500", "中证小盘500指数") is True
+    assert iqf.name_compatible("半导体材料设备", "中证半导体材料设备主题指数") is True
+    # 缺名不拦截
+    assert iqf.name_compatible("湾创100(CNI)", "") is True
+
+
+def test_parse_csindex_attaches_returned_name() -> None:
+    bars = iqf.parse_csindex_perf({"data": [{
+        "tradeDate": "20261127", "open": 1, "high": 2, "low": 0.5, "close": 1.5,
+        "indexNameCn": "沪深300",
+    }]})
+    assert bars[0]["index_name"] == "沪深300"
+
+
+def test_run_rejects_csindex_name_mismatch_and_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """代码撞号：980001 湾创100 查中证官网返回 中华半导体芯片全收益 -> 丢弃换源。"""
+    universe = [iqf.IndexMeta("980001", "SZ", "湾创100(CNI)")]
+    wrong = _bar(TARGET, 12710.96)
+    wrong["index_name"] = "中华半导体芯片全收益"
+    fetchers = {
+        "csindex_perf": _FakeFetcher([wrong]),
+        "cn_index_em": _FakeFetcher([_bar(TARGET, 1232.4)]),
+    }
+    writes: list = []
+    _wire_run(monkeypatch, universe, fetchers, writes)
+    result = iqf.run(target_date=TARGET, now=datetime(2026, 11, 27, 16, 0, tzinfo=CN),
+                     conn_factory=lambda: object(), fetchers=fetchers,
+                     writer=lambda conn, rows: writes.append(rows) or len(rows),
+                     sleep_seconds=0)
+    assert result["by_source"] == {"cn_index_em": 1}
+    assert result["failure_reasons"].get("name_mismatch") == 1
+    flat = [row for batch in writes for row in batch]
+    assert flat and flat[0].source == "cn_index_em"
+    assert flat[0].close == pytest.approx(1232.4)

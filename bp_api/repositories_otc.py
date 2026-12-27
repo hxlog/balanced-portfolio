@@ -28,9 +28,34 @@ from bp_ingest.holidays_cn import (
 logger = logging.getLogger(__name__)
 
 MARKET = "CN"
-CALENDAR_FLOOR = date(2019, 1, 1)      # 历史下界(覆盖存续簿记回看)
+# 2018 沪深交易所工作日休市日（国办发明电〔2017〕12号 / 交易所休市安排；仅列工作日）
+_CN_2018_WEEKDAY_HOLIDAYS = frozenset(date.fromisoformat(s) for s in (
+    "2018-01-01",
+    "2018-02-15", "2018-02-16", "2018-02-19", "2018-02-20", "2018-02-21",
+    "2018-04-05", "2018-04-06",
+    "2018-04-30", "2018-05-01",
+    "2018-06-18",
+    "2018-09-24",
+    "2018-10-01", "2018-10-02", "2018-10-03", "2018-10-04", "2018-10-05",
+    "2018-12-31",
+))
+HOLIDAY_2018_SOURCE = "国办发明电〔2017〕12号（沪深交易所2018年休市安排）"
+CALENDAR_FLOOR = date(2018, 1, 1)      # 历史下界(覆盖存续簿记回看，含2018金标)
 CALENDAR_YEARS_AHEAD = 2               # 未来外推年数
 _OTC_DEAL_RESULT_TTL = 86400           # Redis 单簿记 last_result 缓存 24h
+
+
+def _verified_cn_holidays(year: int) -> Optional[frozenset[date]]:
+    if year == 2018:
+        return _CN_2018_WEEKDAY_HOLIDAYS
+    return CN_HOLIDAYS_BY_YEAR.get(year)
+
+
+def _is_verified_trading_day(d: date) -> Optional[bool]:
+    holidays = _verified_cn_holidays(d.year)
+    if holidays is None:
+        return None
+    return d.isoweekday() <= 5 and d not in holidays
 
 
 def _deal_result_cache_key(deal_id: int) -> str:
@@ -57,16 +82,25 @@ def _json_safe(obj):
 # 交易日历（基于静态官方节假日清单 + DB bp_trading_calendar，零 akshare）
 # ---------------------------------------------------------------------------
 def _static_cn_trading_days(start: date = CALENDAR_FLOOR, end: Optional[date] = None) -> list[date]:
-    """返回已知官方清单年份内的交易日列表（2019-2027 含国办发明电〔2026〕10号）。"""
+    """返回已知官方清单年份内的交易日列表（2018-2027，含 2018 与 2027 国办发明电安排）。"""
     max_year = max(CN_HOLIDAYS_BY_YEAR)
     ceil = min(end, date(max_year, 12, 31)) if end is not None else date(max_year, 12, 31)
     if ceil < start:
         return []
-    return iter_cn_trading_days(start, ceil)
+    out: list[date] = []
+    d = start
+    while d <= ceil:
+        verified = _is_verified_trading_day(d)
+        if verified is True:
+            out.append(d)
+        elif verified is None and d.weekday() < 5 and not is_estimated_cn_holiday(d):
+            out.append(d)
+        d += timedelta(days=1)
+    return out
 
 
 def refresh_trading_calendar(conn: psycopg.Connection, years_ahead: int = CALENDAR_YEARS_AHEAD) -> dict:
-    """使用官方节假日清单（2019-2027）+ 预估节假日外推补足未来，upsert 到 bp_trading_calendar。
+    """使用官方节假日清单（2018-2027）+ 预估节假日外推补足未来，upsert 到 bp_trading_calendar。
 
     不覆盖 confidence='custom' 的行（用户手工调整优先）。
     """
@@ -78,9 +112,15 @@ def refresh_trading_calendar(conn: psycopg.Connection, years_ahead: int = CALEND
     d = CALENDAR_FLOOR
     n_official = n_estimated = 0
     while d <= ceil:
-        if d.year in CN_HOLIDAYS_BY_YEAR:
-            is_tr = is_cn_trading_day(d)
-            note = HOLIDAY_2027_SOURCE if d.year == 2027 else None
+        verified = _verified_cn_holidays(d.year)
+        if verified is not None:
+            is_tr = d.isoweekday() <= 5 and d not in verified
+            if d.year == 2018:
+                note = HOLIDAY_2018_SOURCE
+            elif d.year == 2027:
+                note = HOLIDAY_2027_SOURCE
+            else:
+                note = None
             rows.append((MARKET, d, is_tr, "official", note))
             if is_tr:
                 n_official += 1
@@ -128,12 +168,21 @@ def get_calendar(conn: psycopg.Connection, dfrom: date, dto: date) -> list[dict]
     ensure_calendar(conn)
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT cal_date, is_trading, confidence FROM bp_trading_calendar
+            """SELECT cal_date, is_trading, confidence, note FROM bp_trading_calendar
                WHERE market=%s AND cal_date BETWEEN %s AND %s ORDER BY cal_date""",
             (MARKET, dfrom, dto),
         )
         rows = cur.fetchall()
-    return [{"date": r[0].isoformat(), "is_trading": bool(r[1]), "confidence": r[2]} for r in rows]
+    return [
+        {
+            "date": r[0].isoformat(),
+            "is_trading": bool(r[1]),
+            "confidence": r[2],
+            # 官方公告来源 / 备注（如 2027 年国办发明电来源链接）；estimated 表示尚未公布
+            "note": r[3] if len(r) > 3 else None,
+        }
+        for r in rows
+    ]
 
 
 def load_calendar_view(
@@ -141,30 +190,74 @@ def load_calendar_view(
 ) -> TradingCalendarView:
     """构建 [start-buffer, end+buffer] 内交易日的视图, 供定价引擎使用。
 
-    DB 为空则退化到静态官方节假日清单 (bp_ingest/holidays_cn.py), 再退化到预估节假日。
+    修复：DB 中只有部分年份/部分日期时，不再把缺失日期当作休市；
+    逐日按「DB 行(优先 official/custom) > 可核验官方清单(2018–2027) > 明确 estimated 估算」补齐。
+    未知年份不冒充 official，也不因未知而把工作日判为休市。
     """
-    lo = min(start, CALENDAR_FLOOR) - timedelta(days=5)
-    hi = end + timedelta(days=5)
+    # 缓冲覆盖最长官方休市（春节/国庆可达 9–11 个自然日）加上到期日 following 递延与 T+1 支付日。
+    lo = start - timedelta(days=21)
+    hi = end + timedelta(days=21)
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT cal_date FROM bp_trading_calendar
-               WHERE market=%s AND is_trading AND cal_date BETWEEN %s AND %s ORDER BY cal_date""",
+            """SELECT cal_date, is_trading, confidence FROM bp_trading_calendar
+               WHERE market=%s AND cal_date BETWEEN %s AND %s ORDER BY cal_date""",
             (MARKET, lo, hi),
         )
-        days = [r[0] for r in cur.fetchall()]
-    if days:
-        return TradingCalendarView(days)
-    # fallback: 静态官方清单 (2019-2027) + 预估节假日外推
-    gen = []
+        rows = cur.fetchall()
+    db_map: dict[date, tuple[bool, str]] = {}
+    for r in rows:
+        db_map[r[0]] = (bool(r[1]), str(r[2] or "unknown"))
+    days: list[date] = []
+    sources: set[str] = set()
+    core_sources: set[str] = set()
+    filled = 0
     d = lo
     while d <= hi:
-        if d.year in CN_HOLIDAYS_BY_YEAR:
-            if is_cn_trading_day(d):
-                gen.append(d)
-        elif d.weekday() < 5 and not is_estimated_cn_holiday(d):
-            gen.append(d)
+        verified = _is_verified_trading_day(d)
+        info = db_map.get(d)
+        if info is not None:
+            is_tr, conf = info
+            if verified is not None and conf not in ("official", "custom"):
+                # DB 的 estimated/unknown 不能覆盖可核验官方安排
+                is_tr = verified
+                conf = "official_static"
+            if is_tr:
+                days.append(d)
+            sources.add(conf)
+            if start <= d <= end:
+                core_sources.add(conf)
+        elif verified is not None:
+            if verified:
+                days.append(d)
+            sources.add("official_static")
+            if start <= d <= end:
+                core_sources.add("official_static")
+            filled += 1
+        else:
+            # 未核验年份且 DB 缺失：明确标注 estimated；工作日不因未知而休市
+            is_tr = d.weekday() < 5 and not is_estimated_cn_holiday(d)
+            if is_tr:
+                days.append(d)
+            sources.add("estimated")
+            if start <= d <= end:
+                core_sources.add("estimated")
+            filled += 1
         d += timedelta(days=1)
-    return TradingCalendarView(gen)
+    view = TradingCalendarView(days)
+    official_sources = {"official", "official_static", "custom"}
+    basis = core_sources or sources
+    if basis and basis <= official_sources:
+        view.calendar_confidence = "official"
+    elif "official" in basis or "official_static" in basis:
+        view.calendar_confidence = "mixed"
+    elif basis == {"unknown"}:
+        view.calendar_confidence = "unknown"
+    else:
+        view.calendar_confidence = "estimated"
+    view.calendar_sources = sorted(sources)
+    view.calendar_filled_days = filled
+    view.calendar_db_rows = len(db_map)
+    return view
 
 
 # ---------------------------------------------------------------------------

@@ -4,8 +4,8 @@ import { guardBffRequest, requireSessionUser } from "@/lib/bff/guard";
 import { apiBase, internalHeaders } from "@/lib/session-server";
 
 const BasketPatchSchema = z.object({
-  name: z.string().trim().min(1).max(120).optional(),
-  description: z.string().max(1000).nullable().optional(),
+  name: z.string().trim().min(1).max(80).optional(),
+  description: z.string().max(500).nullable().optional(),
   method: z.string().trim().min(1).max(60).optional(),
   assets: z
     .array(
@@ -15,7 +15,7 @@ const BasketPatchSchema = z.object({
       }),
     )
     .min(1)
-    .max(50)
+    .max(64)
     .optional(),
   params: z.record(z.string(), z.unknown()).optional(),
   latest_result: z.record(z.string(), z.unknown()).nullable().optional(),

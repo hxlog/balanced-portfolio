@@ -124,11 +124,11 @@ def test_parse_kline_rows() -> None:
     assert hfq[0].volume == 126245100
 
 
-def test_parse_kline_qfq_uses_matching_market_and_adjust_only() -> None:
+def test_parse_kline_hfq_uses_matching_market_and_adjust_only() -> None:
     day = ["2026-11-23", "1", "2", "3", "1", "10"]
-    payload = {"data": {"bj920001": {"qfqday": [day]}, "sz920001": {"day": [day]}}}
-    bars = parse_kline_rows(payload, "920001", "qfq", source="tencent_kline")
-    assert [(b.close, b.adjust) for b in bars] == [(2, "qfq")]
+    payload = {"data": {"bj920001": {"hfqday": [day]}, "sz920001": {"day": [day]}}}
+    bars = parse_kline_rows(payload, "920001", "hfq", source="tencent_kline")
+    assert [(b.close, b.adjust) for b in bars] == [(2, "hfq")]
     assert parse_kline_rows(payload, "920001", "bfq", source="tencent_kline") == []
 
 

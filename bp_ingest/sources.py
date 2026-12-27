@@ -641,9 +641,9 @@ def _fetch_bond_csi_treasury(symbol: str, start: date, end: date, extra: dict) -
 
 
 def _fetch_etf_em(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """直连东财 push2his 拉 ETF 日 K (bfq/qfq/hfq)。"""
+    """直连东财 push2his 拉 ETF 日 K (bfq/hfq)。"""
     adjust = str(extra.get("adjust", "hfq") or "hfq")
-    fqt = {"bfq": "0", "qfq": "1", "hfq": "2"}.get(adjust, "2")
+    fqt = {"bfq": "0", "hfq": "2"}.get(adjust, "2")
     s = symbol.strip()
     secid = f"1.{s}" if s.startswith(("5", "6", "9")) else f"0.{s}"
     kl = _push2his_klines(
@@ -688,7 +688,7 @@ def _fetch_etf_sina(symbol: str, start: date, end: date, extra: dict) -> pd.Data
 
 
 # ---------------------------------------------------------------------
-# 腾讯 web.ifzq.gtimg.cn fqkline (ETF/指数通用; 支持 qfq/hfq/不复权)
+# 腾讯 web.ifzq.gtimg.cn fqkline (ETF/指数通用; 支持 hfq/不复权)
 # ---------------------------------------------------------------------
 _TX_KLINE_COLS = ["date", "open", "close", "high", "low", "volume"]
 
@@ -721,7 +721,7 @@ def _fetch_tx_kline(
     """直连腾讯 fqkline 拉取日 K(ETF/指数通用), 按 800/页向前分页拼全历史。
 
     端点 https://ifzq.gtimg.cn/appstock/app/fqkline/get
-    param 格式: {code},day,{start},{end},{count},{fq}  (fq: qfq / hfq / 空=不复权)
+    param 格式: {code},day,{start},{end},{count},{fq}  (fq: hfq / 空=不复权)
     日线行: [date, open, close, high, low, volume] (无 amount/换手率)。
 
     复权口径注意: 腾讯 hfq 为「单位累计净值」口径(每份 1.0 起步), 与东财 hfq 的
@@ -730,7 +730,7 @@ def _fetch_tx_kline(
     """
     import requests as _requests
 
-    fq = {"bfq": "", "qfq": "qfq", "hfq": "hfq", "": ""}.get(adjust, adjust)
+    fq = {"bfq": "", "hfq": "hfq", "": ""}.get(adjust, adjust)
     code = _tx_market_prefix(symbol)
     # 2026-12-05 起 ifzq.gtimg.cn 被腾讯 WAF 返回 501 拦截页；web.ifzq.gtimg.cn
     # 为同一接口的可用入口（实测 ETF/指数均 200）。
@@ -755,7 +755,7 @@ def _fetch_tx_kline(
         node = (data.get("data") or {}).get(code)
         if not isinstance(node, dict):
             break
-        key = {"qfq": "qfqday", "hfq": "hfqday", "": "day"}.get(fq, "day")
+        key = {"hfq": "hfqday", "": "day"}.get(fq, "day")
         arr = node.get(key) or node.get("day") or []
         if not arr:
             break
@@ -780,7 +780,7 @@ def _fetch_tx_kline(
 
 
 def _fetch_etf_tx(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """腾讯 ETF 日 K; adjust 从 extra 取(qfq/hfq/空), 默认不复权。"""
+    """腾讯 ETF 日 K; adjust 从 extra 取(hfq/空), 默认不复权。"""
     adjust = extra.get("adjust", "") or ""
     return _fetch_tx_kline(symbol, start, end, adjust)
 
@@ -1001,9 +1001,9 @@ def _stock_prefix(symbol: str) -> str:
     return f"sz{s}"
 
 
-def _fetch_sina_adj_factors(sina_sym: str, kind: str) -> list[tuple[date, float]]:
-    """拉取新浪个股复权因子 JS (`hfq.js` / `qfq.js`)。"""
-    url = f"https://finance.sina.com.cn/realstock/company/{sina_sym}/{kind}.js"
+def _fetch_sina_hfq_factors(sina_sym: str) -> list[tuple[date, float]]:
+    """拉取新浪个股后复权因子 JS (`hfq.js`)。"""
+    url = f"https://finance.sina.com.cn/realstock/company/{sina_sym}/hfq.js"
     r = requests.get(url, headers={"Referer": "https://finance.sina.com.cn/"}, timeout=20)
     if r.status_code != 200 or not r.text:
         return []
@@ -1022,7 +1022,7 @@ def _factor_for_day(factors: list[tuple[date, float]], day: date) -> float:
 
 
 def _fetch_stock_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """新浪个股日线 (直连 CN_MarketData + hfq/qfq 因子, 零 akshare); 支持 bfq/qfq/hfq。"""
+    """新浪个股日线 (直连 CN_MarketData + hfq 因子, 零 akshare); 支持 bfq/hfq。"""
     adjust = str(extra.get("adjust", "bfq") or "bfq").lower()
     sina_sym = _stock_prefix(symbol)
     try:
@@ -1034,23 +1034,20 @@ def _fetch_stock_sina(symbol: str, start: date, end: date, extra: dict) -> pd.Da
         return pd.DataFrame(columns=STANDARD_COLUMNS)
     if df.empty or adjust in ("", "bfq"):
         return df
-    if adjust not in ("qfq", "hfq"):
+    if adjust != "hfq":
         return df
-    factors = _fetch_sina_adj_factors(sina_sym, adjust)
+    factors = _fetch_sina_hfq_factors(sina_sym)
     if not factors:
         return df
     out = df.copy()
-    mults = [
-        _factor_for_day(factors, d) if adjust == "hfq" else (1.0 / (_factor_for_day(factors, d) or 1.0))
-        for d in out["trade_date"]
-    ]
+    mults = [_factor_for_day(factors, d) for d in out["trade_date"]]
     for col in ("open", "high", "low", "close"):
         out[col] = pd.to_numeric(out[col], errors="coerce") * pd.Series(mults, index=out.index)
     return out
 
 
 def _fetch_stock_tx(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
-    """腾讯个股日线(备源); 支持 bfq/qfq/hfq。"""
+    """腾讯个股日线(备源); 支持 bfq/hfq。"""
     adjust = str(extra.get("adjust", "") or "")
     return _fetch_tx_kline(symbol, start, end, adjust)
 
@@ -1176,12 +1173,12 @@ def get_adapter(source: str) -> SourceAdapter:
 
 
 # 多源聚合降级链(主源 → 降级源)。仅聚合「收益率一致」的源:
-# 同复权口径(qfq↔qfq / hfq↔hfq / 指数不复权)下, 各源绝对价仅差一个常数倍(累计收益率相同),
+# 同复权口径(hfq↔hfq / 指数不复权)下, 各源绝对价仅差一个常数倍(累计收益率相同),
 # 因此可用「重叠日收盘比值」把降级源重锚到主源口径, 绝不混用原始绝对价。
-# 只有东财/腾讯提供真正后复权(hfq); 新浪 ETF 仅原始价(不复权), 不纳入 hfq/qfq 聚合链。
+# 只有东财/腾讯提供真正后复权(hfq); 新浪 ETF 仅原始价(不复权), 不纳入 hfq 聚合链。
 #
 # 指数(不复权): 东财 → 新浪 → 腾讯(三者同值, 比值恒 1)。
-# ETF: 东财 → 腾讯, adjust 由资产 extra_params.adjust 驱动(hfq 为回测口径; qfq 仅 probe/展示)。
+# ETF: 东财 → 腾讯, adjust 由资产 extra_params.adjust 驱动(hfq 为回测口径)。
 # 加密: BTC-USD 现货(yfinance) → CME 期货(新浪), 期货/现货基差经重锚吸收
 # (有重叠日用重叠收盘比值; 主源整段失败/被 429 时用库中锚点, 周末锚点取期货帧
 # ≤锚点日最近一根, 容差 7 天)。

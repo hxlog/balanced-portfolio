@@ -1,0 +1,2 @@
+# 每周日 03:00 回补 Binance 30 天历史（OI/多空比/主动买卖/标记价/日线/资金费率）
+0 3 * * 0 root cd /opt/balanced-portfolio && flock -n /tmp/bp-bp-crypto-backfill.lock timeout 1800 env BP_BINANCE_HTTP_PROXY=http://127.0.0.1:10809 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/crypto_history_backfill.py >> /var/log/bp-crypto-backfill.log 2>&1

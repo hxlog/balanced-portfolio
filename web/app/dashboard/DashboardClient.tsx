@@ -65,6 +65,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { EChart } from "@/components/EChart";
 import { RiskMatrixSection } from "@/components/RiskMatrixSection";
+import { StressAttribution } from "@/components/StressAttribution";
 import { DashboardToc } from "@/components/DashboardToc";
 import { ChartLightbox } from "@/components/ChartLightbox";
 import { ConfirmRecomputeDialog } from "@/components/ConfirmRecomputeDialog";
@@ -96,6 +97,8 @@ import { formatPortfolioUpdatedDate } from "@/lib/portfolio-format";
 import { useQueryClient } from "@tanstack/react-query";
 import { fetchResult, invalidatePortfolio, qk, useAssets } from "@/lib/queries";
 import { DashboardContentSkeleton } from "./DashboardSkeleton";
+import { PortfolioCardGrid, type PortfolioSummary } from "./PortfolioCards";
+import { extractStressWindows } from "@/lib/portfolio-preview";
 
 const ZERO_EPS = 0.0005; // 隐藏 < 0.05% 的权重噪声
 const HOLDINGS_DISPLAY_MIN = 0.05; // 勾选「不显示低于5%」时的合并阈值
@@ -454,6 +457,28 @@ function DashboardView({
     corr,
     quadrant_weights: quadrantWeights,
   } = data;
+  // 组合卡片区的指标/净值缩略线（/api/bff/dashboard/summary；失败时卡片只显示名称与方法）。
+  const [portfolioSummaries, setPortfolioSummaries] = useState<Record<number, PortfolioSummary>>({});
+  useEffect(() => {
+    let active = true;
+    fetch("/api/bff/dashboard/summary", { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((payload: { data?: { portfolios?: PortfolioSummary[] } } | null) => {
+        if (!active || !payload?.data?.portfolios) return;
+        const map: Record<number, PortfolioSummary> = {};
+        for (const summary of payload.data.portfolios) {
+          map[summary.portfolio_id] = summary;
+        }
+        setPortfolioSummaries(map);
+      })
+      .catch(() => {
+        /* 摘要失败不影响主流程：卡片仍可切换，指标显示 — */
+      });
+    return () => {
+      active = false;
+    };
+    // userId 变化（登录/登出）时重新拉取，让「我的组合」卡片获得指标。
+  }, [userId]);
   const mPort = metrics.portfolio;
   const mBench = metrics.benchmark;
   /**
@@ -498,7 +523,7 @@ function DashboardView({
   );
   const bandPct =
     portfolio.rebalance_band != null
-      ? +(portfolio.rebalance_band * 100).toFixed(1)
+      ? +(portfolio.rebalance_band * 100).toFixed(2)
       : 5;
 
   // key -> display name
@@ -510,6 +535,11 @@ function DashboardView({
     );
     return m;
   }, [holdings, portfolio.assets]);
+
+  const stressWindows = useMemo(
+    () => extractStressWindows(mPort),
+    [mPort],
+  );
 
   // ---- 净值区间过滤 ----
   const [range, setRange] = useState<"1y" | "3y" | "all">("all");
@@ -936,13 +966,19 @@ function DashboardView({
     [navDisplay, theme, benchName],
   );
 
+  // 组合选择器：我的方案优先，示例置尾。
+  const myPortfolios = portfolios.filter(
+    (p) => !p.is_demo && userId != null && p.owner_user_id === userId,
+  );
   const demoPortfolios = portfolios.filter((p) => p.is_demo);
-  const otherPortfolios = portfolios.filter((p) => !p.is_demo);
+  const otherPortfolios = portfolios.filter(
+    (p) => !p.is_demo && !(userId != null && p.owner_user_id === userId),
+  );
   const selectValue = idParam ?? String(portfolio.portfolio_id);
   // 列表接口 /api/portfolios 不返回 result_updated_at / data_as_of_date：
   // 仅当字段存在时显示最近更新日期，缺失时整段不渲染（不阻塞下拉渲染）。
   const updatedLabel = formatPortfolioUpdatedDate(portfolio);
-  const allPortfolios = [...demoPortfolios, ...otherPortfolios];
+  const allPortfolios = [...myPortfolios, ...otherPortfolios, ...demoPortfolios];
   // 与 ReorderDialog 的可排集合同口径(demo 仅管理员可排, 非 demo 仅 owner 可排):
   // 入口只在「至少 2 个可排项」时出现, 免得管理员看着一堆别人的组合点进去却只有 1 项可拖。
   const sortableCount = selectSortablePortfolios(portfolios, { isSuperAdmin, userId }).length;
@@ -957,6 +993,7 @@ function DashboardView({
   )?.method;
 
   const tocItems = [
+    { id: "portfolios", label: "组合列表" },
     { id: "params", label: "组合参数" },
     { id: "quadrant", label: "四象限配置矩阵" },
     { id: "holdings", label: "当期持仓" },
@@ -967,6 +1004,9 @@ function DashboardView({
     { id: "metrics", label: "绩效指标对比" },
     { id: "distribution", label: "日收益率分布" },
     { id: "attribution", label: "绩效归因" },
+    ...(stressWindows.length > 0
+      ? [{ id: "stress", label: "历史压力" }]
+      : []),
     { id: "risk-matrix", label: "相关性与协方差矩阵" },
   ];
 
@@ -975,6 +1015,22 @@ function DashboardView({
       <div className="flex gap-6">
         <DashboardToc items={tocItems} />
         <div className="flex-1 min-w-0 space-y-4 sm:space-y-6">
+          {/* 组合卡片区：我的方案在前、示例置尾；点击切换 ?id= */}
+          <section id="portfolios" className="scroll-mt-24">
+            <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+              <h2 className="text-base font-medium tracking-tight">组合列表</h2>
+              <span className="text-xs text-muted-foreground">
+                我的方案在前 · 示例置尾 · 点击卡片切换
+              </span>
+            </div>
+            <PortfolioCardGrid
+              portfolios={[...myPortfolios, ...otherPortfolios, ...demoPortfolios]}
+              summaries={portfolioSummaries}
+              activeId={portfolio.portfolio_id}
+              onSelect={onSelectPortfolio}
+            />
+          </section>
+
           {/* Top bar */}
           <div className="bg-card border border-border rounded-xl overflow-hidden">
             <div className="px-5 pt-5 pb-4 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
@@ -1015,7 +1071,7 @@ function DashboardView({
             {/* 组合工具条：三列网格让「组合下拉」在整行真正居中（320–360px 宽），
                 左侧放排序入口、右侧放操作按钮，两者都不挤占中心；并展示最近更新日期。 */}
             <div className="border-t border-border bg-muted/20 px-4 py-3 sm:px-5">
-              <div className="flex flex-col gap-3 lg:grid lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:items-center">
+              <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                 <div className="hidden lg:flex lg:justify-start">
                   {isWhitelisted && sortableCount > 1 && (
                     <ReorderDialog
@@ -1025,8 +1081,8 @@ function DashboardView({
                   )}
                 </div>
 
-                <div className="flex min-w-0 flex-col items-center gap-1.5">
-                  <div className="flex w-full flex-col items-center gap-2 sm:flex-row sm:justify-center sm:gap-3">
+                <div className="flex min-w-0 flex-1 flex-col items-start gap-1.5">
+                  <div className="flex w-full flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-start sm:gap-3">
                     <span className="shrink-0 text-xs font-medium uppercase tracking-wide text-muted-foreground">
                       组合
                     </span>
@@ -1039,10 +1095,30 @@ function DashboardView({
                         <SelectValue placeholder="选择组合" />
                       </SelectTrigger>
                       <SelectContent
-                        align="center"
+                        align="start"
                         sideOffset={6}
                         className="w-[min(22rem,calc(100vw-2rem))]"
                       >
+                        {myPortfolios.length > 0 && (
+                          <SelectGroup>
+                            <SelectLabel>我的组合</SelectLabel>
+                            {myPortfolios.map((p) => (
+                              <SelectItem
+                                key={p.portfolio_id}
+                                value={String(p.portfolio_id)}
+                              >
+                                <span className="flex w-full items-center justify-between gap-3">
+                                  <span className="truncate">{p.name}</span>
+                                  {formatPortfolioUpdatedDate(p) ? (
+                                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                      {formatPortfolioUpdatedDate(p)}
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        )}
                         {demoPortfolios.length > 0 && (
                           <SelectGroup>
                             <SelectLabel>示例组合</SelectLabel>
@@ -1104,7 +1180,7 @@ function DashboardView({
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center justify-center gap-1.5 lg:justify-end">
+                <div className="flex flex-wrap items-center justify-start gap-1.5 lg:justify-end">
                   {canEdit && (
                     <Button variant="outline" size="sm" asChild>
                       <a href={`/builder?id=${portfolio.portfolio_id}`}>
@@ -2044,6 +2120,15 @@ function DashboardView({
                 />
               )}
 
+              {stressWindows.length > 0 && (
+                <div id="stress" className="scroll-mt-24">
+                  <StressAttribution
+                    windows={stressWindows}
+                    nameMap={nameMap}
+                  />
+                </div>
+              )}
+
               <RiskMatrixSection
                 corr={corr}
                 portfolioId={portfolio.portfolio_id}
@@ -2205,7 +2290,7 @@ function RebalanceSummary({
         <p className="font-medium text-foreground">{rb.trade_date} · 建仓</p>
         <p className="text-muted-foreground">
           回测有效起点，按当日最优权重建立初始持仓；此后各成分权重随市场涨跌自然漂移，直至偏离超过{" "}
-          {bandPct} 个百分点时再平衡。
+          {bandPct.toFixed(2)} 个百分点时再平衡。
         </p>
       </>
     );
@@ -2224,13 +2309,13 @@ function RebalanceSummary({
       </p>
       <p className="text-muted-foreground">
         自上次调仓后，组合权重随行情漂移；系统每日重算最优目标权重，当任一成分实际权重偏离目标超过{" "}
-        {bandPct} 个百分点时，触发整体再平衡并调回当日最优。
+        {bandPct.toFixed(2)} 个百分点时，触发整体再平衡并调回当日最优。
       </p>
       {assetName && devPp != null && trigger && (
         <p>
           <span className="text-muted-foreground">触发原因：</span>「{assetName}
           」漂移最大，实际 {pct(trigger.drift)} vs 目标 {pct(trigger.target)}
-          （偏离 {devPp.toFixed(2)}pp &gt; {bandPct}
+          （偏离 {devPp.toFixed(2)}pp &gt; {bandPct.toFixed(2)}
           pp），系统将全部成分整体调回当日最优目标权重（全量再平衡）。
         </p>
       )}
@@ -2579,6 +2664,7 @@ function RunningPortfolioView({
   router: ReturnType<typeof useRouter>;
   onRefresh: () => void;
 }) {
+  const { userId } = useAuth();
   const [current, setCurrent] = useState(status);
   const task = current.active_task;
   const pct =
@@ -2609,8 +2695,13 @@ function RunningPortfolioView({
     };
   }, [status.portfolio_id, onRefresh]);
 
+  const myPortfolios = portfolios.filter(
+    (p) => !p.is_demo && userId != null && p.owner_user_id === userId,
+  );
   const demoPortfolios = portfolios.filter((p) => p.is_demo);
-  const otherPortfolios = portfolios.filter((p) => !p.is_demo);
+  const otherPortfolios = portfolios.filter(
+    (p) => !p.is_demo && !(userId != null && p.owner_user_id === userId),
+  );
 
   return (
     <div className="flex-1 px-4 py-6 sm:p-6 max-w-4xl mx-auto w-full space-y-6">
@@ -2630,10 +2721,10 @@ function RunningPortfolioView({
               <SelectValue placeholder="选择组合" />
             </SelectTrigger>
             <SelectContent>
-              {demoPortfolios.length > 0 && (
+              {myPortfolios.length > 0 && (
                 <SelectGroup>
-                  <SelectLabel>示例组合</SelectLabel>
-                  {demoPortfolios.map((p) => (
+                  <SelectLabel>我的组合</SelectLabel>
+                  {myPortfolios.map((p) => (
                     <SelectItem
                       key={p.portfolio_id}
                       value={String(p.portfolio_id)}
@@ -2652,6 +2743,19 @@ function RunningPortfolioView({
                       value={String(p.portfolio_id)}
                     >
                       {p.name} #{p.portfolio_id}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              )}
+              {demoPortfolios.length > 0 && (
+                <SelectGroup>
+                  <SelectLabel>示例组合</SelectLabel>
+                  {demoPortfolios.map((p) => (
+                    <SelectItem
+                      key={p.portfolio_id}
+                      value={String(p.portfolio_id)}
+                    >
+                      {p.name}
                     </SelectItem>
                   ))}
                 </SelectGroup>
@@ -2717,7 +2821,7 @@ function PortfolioParamsCard({
       : DEFAULT_MAX_WEIGHT_PCT;
   const bandPct =
     portfolio.rebalance_band != null
-      ? +(portfolio.rebalance_band * 100).toFixed(1)
+      ? +(portfolio.rebalance_band * 100).toFixed(2)
       : 5;
   const items = [
     { label: "优化方法", value: methodLabel(currentMethod) },
@@ -2740,7 +2844,7 @@ function PortfolioParamsCard({
         "-",
     },
     { label: "对比基准", value: benchLabel },
-    { label: "再平衡带", value: `${bandPct} 个百分点` },
+    { label: "再平衡带", value: `${bandPct.toFixed(2)} 个百分点` },
     { label: "单资产上限", value: `${maxPct}%` },
     { label: "手续费", value: pct(portfolio.fee_rate ?? 0, 3) },
     { label: "滑点", value: pct(portfolio.slippage_rate ?? 0, 3) },

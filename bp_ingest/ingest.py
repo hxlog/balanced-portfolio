@@ -164,11 +164,11 @@ def _build_rows(df: pd.DataFrame, cfg: ConfigRow, adjust: str = "bfq") -> list[Q
 
 
 
-_ADJUST_LABEL = {"bfq": "不复权", "qfq": "前复权", "hfq": "后复权"}
+_ADJUST_LABEL = {"bfq": "不复权", "hfq": "后复权"}
 
 
 def _adjust_modes(cfg: ConfigRow) -> tuple[str, ...]:
-    """该资产需要抓取的口径；股票默认 bfq/qfq/hfq，指数与 ETF 由配置指定。"""
+    """该资产需要抓取的口径；股票默认 bfq/hfq，指数与 ETF 由配置指定。"""
     modes = tuple(mode for mode in (cfg.adjust_modes or ()) if mode)
     if not modes:
         modes = (cfg.adjust or "bfq",)

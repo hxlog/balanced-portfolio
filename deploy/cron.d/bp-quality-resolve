@@ -1,0 +1,2 @@
+# 每日 10:05 自动解决过期的 bp_etl_quality_issue（sanitize 丢弃候选 >1 天；其余 >7 天）
+5 10 * * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-quality-resolve.lock timeout 300 nice -n 12 .venv/bin/python -m scripts.resolve_quality_issues --apply >> /var/log/bp-quality-resolve.log 2>&1

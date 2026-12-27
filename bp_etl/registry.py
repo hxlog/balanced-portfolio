@@ -1,7 +1,7 @@
 """数据集/源/通道注册表。
 
 约束（设计 §3/§6）：
-- A 股、场内基金按确认日重定前复权基准，港股与旧链沿用 bfq/hfq。
+- A 股、场内基金、港股与旧链均只使用 bfq/hfq 两种复权口径。
 - 每个 (dataset, adjust) 必须声明唯一锚定源（anchor），回退链只能用于补缺/校验。
 - 每个源必须声明出口通道与限速画像；EM push2his 只允许 relay 通道。
 """
@@ -125,11 +125,6 @@ def validate_registry(
 # P1 四个数据集（与既有历史基准保持一致：A股 hfq=新浪、ETF/HK hfq=腾讯、bfq=腾讯 qt）
 # ---------------------------------------------------------------------------
 SOURCES: dict[str, SourceSpec] = {
-    "local_qfq": SourceSpec(
-        name="local_qfq", adapter="adjustment.rebase", channel="local",
-        adjust_support=("qfq",), rate_per_sec=1.0, concurrency=1,
-        dataset_kinds=("a_stock", "etf"),
-    ),
     "tencent_qt": SourceSpec(
         name="tencent_qt", adapter="tencent.qt_batch", channel="direct",
         adjust_support=("bfq",), rate_per_sec=8.0, concurrency=6, batch=60,
@@ -190,12 +185,12 @@ _MID = time(23, 30)  # 用于 nav 的“目标就绪”；实际以管理页/SLA
 REGISTRY: dict[str, DatasetSpec] = {
     "a_stock": DatasetSpec(
         name="a_stock", table="bp_stock_quote_daily", key_column="symbol",
-        value_kind="bar", adjust_modes=ALLOWED_ADJUST,
-        anchor={"bfq": "tencent_qt", "hfq": "sina_kline", "qfq": "local_qfq"},
-        fallback={"bfq": ("tencent_kline", "em_kline"), "hfq": ("tencent_kline",), "qfq": ()},
+        value_kind="bar", adjust_modes=("bfq", "hfq"),
+        anchor={"bfq": "tencent_qt", "hfq": "sina_kline"},
+        fallback={"bfq": ("tencent_kline", "em_kline"), "hfq": ("tencent_kline",)},
         universe="a_stock_master", coverage_kind="stock", close_confirm="A",
-        schedule_start={"bfq": time(15, 15), "hfq": time(15, 20), "qfq": time(15, 25)},
-        target_time={"bfq": time(15, 30), "hfq": time(16, 30), "qfq": time(16, 45)},
+        schedule_start={"bfq": time(15, 15), "hfq": time(15, 20)},
+        target_time={"bfq": time(15, 30), "hfq": time(16, 30)},
         escalate_after=timedelta(hours=2), coverage_min=0.995, max_workers=6,
     ),
     "hk_stock": DatasetSpec(
@@ -213,12 +208,12 @@ REGISTRY: dict[str, DatasetSpec] = {
     ),
     "etf": DatasetSpec(
         name="etf", table="bp_etf_quote_daily", key_column="etf_code",
-        value_kind="bar", adjust_modes=ALLOWED_ADJUST,
-        anchor={"bfq": "tencent_qt", "hfq": "tencent_kline", "qfq": "local_qfq"},
-        fallback={"bfq": ("tencent_kline", "em_kline"), "hfq": ("sina_etf_kline", "em_kline"), "qfq": ()},
+        value_kind="bar", adjust_modes=("bfq", "hfq"),
+        anchor={"bfq": "tencent_qt", "hfq": "tencent_kline"},
+        fallback={"bfq": ("tencent_kline", "em_kline"), "hfq": ("sina_etf_kline", "em_kline")},
         universe="etf_master", coverage_kind="etf", close_confirm="A",
-        schedule_start={"bfq": time(15, 15), "hfq": time(15, 20), "qfq": time(15, 25)},
-        target_time={"bfq": time(15, 30), "hfq": time(16, 30), "qfq": time(16, 45)},
+        schedule_start={"bfq": time(15, 15), "hfq": time(15, 20)},
+        target_time={"bfq": time(15, 30), "hfq": time(16, 30)},
         # ETF 主数据含长期停牌/清盘代码（实测可交易 ~96.7%）；阈值按可交易子集
         escalate_after=timedelta(hours=2), coverage_min=0.96, max_workers=6,
     ),

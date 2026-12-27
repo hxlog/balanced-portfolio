@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { getToken } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import { Skeleton } from "@/components/ui/skeleton";
 
 const DATASET_LABEL: Record<string, string> = {
@@ -62,6 +63,7 @@ function pct(value: number | null | undefined): string {
 }
 
 export function DataHealthPanel({ className }: { className?: string }) {
+  const { ready, isSuperAdmin } = useAuth();
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [runs, setRuns] = useState<RunRow[]>([]);
   const [sources, setSources] = useState<SourceRow[]>([]);
@@ -92,8 +94,9 @@ export function DataHealthPanel({ className }: { className?: string }) {
   }, []);
 
   useEffect(() => {
+    if (!ready) return;
     void load();
-  }, [load]);
+  }, [ready, load]);
 
   const readyCount = useMemo(
     () => (overview?.datasets ?? []).filter((item) => item.ready).length,
@@ -199,17 +202,19 @@ export function DataHealthPanel({ className }: { className?: string }) {
               <div>
                 最近波次：{item.last_run ? `#${item.last_run.run_id} ${item.last_run.status}（${pct(item.last_run.achieved_coverage)}）` : "—"}
               </div>
-              <div className="pt-1">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy === item.dataset}
-                  onClick={() => void replay(item.dataset)}
-                >
-                  {busy === item.dataset ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : null}
-                  重放一波次
-                </Button>
-              </div>
+              {isSuperAdmin ? (
+                <div className="pt-1">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy === item.dataset}
+                    onClick={() => void replay(item.dataset)}
+                  >
+                    {busy === item.dataset ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : null}
+                    重放一波次
+                  </Button>
+                </div>
+              ) : null}
             </CardContent>
           </Card>
         ))}

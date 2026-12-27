@@ -1,0 +1,2 @@
+# 每日 05:20 回填加密合约 30 日资金费率与大户多空历史
+20 5 * * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-bp-crypto-extra.lock timeout 1800 nice -n 12 .venv/bin/python scripts/crypto_extra_backfill.py >> /var/log/bp-crypto-extra.log 2>&1

@@ -1,0 +1,2 @@
+# Binance Vision BTCUSDT/ETHUSDT USD-M 永续日频 metrics/klines 增量同步（近 7 个完整 UTC 日，含补漏）
+0 9 * * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-binance-duo.lock timeout 1800 nice -n 12 ionice -c2 -n7 .venv/bin/python -m scripts.sync_binance_duo --recent --end $(date -u -d 'yesterday' +\%F) --cache-dir /opt/balanced-portfolio/var/binance_duo_cache --apply >> /var/log/bp-binance-duo.log 2>&1

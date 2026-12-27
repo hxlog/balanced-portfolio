@@ -1,5 +1,7 @@
 # P1 · 统一行情 ETL 框架与四类数据当日就绪 实施计划
 
+> **2026-12-27 更新**：计划中的 qfq（前复权）已彻底停用并删除（代码、枚举、数据、`bp_qfq_state`/`bp_qfq_anchor`，见 `ddl/100_drop_qfq.sql`）；本文件为历史实施计划，现行口径仅 `bfq`/`hfq`。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 交付 `bp_etl` 统一行情 ETL：A 股/港股/ETF/基金净值四类数据在交易日当天完成落库、

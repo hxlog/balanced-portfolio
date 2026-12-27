@@ -8,7 +8,7 @@
 import type { Asset } from "./api";
 
 export const BASKET_MAX_ASSETS = 64;
-/** 个股主数据源；后端 upsert_asset_config 自动抓 bfq/hfq 两口径（qfq 已停用）。 */
+/** 个股主数据源；后端 upsert_asset_config 自动抓 bfq/hfq 两口径。 */
 export const STOCK_SOURCE = "stock_sina";
 /** 股票回测主口径（后端固定使用 hfq）。 */
 export const STOCK_BACKTEST_ADJUST = "hfq" as const;

@@ -40,13 +40,16 @@ const SCRAPER_UA_RE =
   /\b(python-requests|python-urllib|httpx|aiohttp|scrapy|curl\/|wget\/|go-http-client|httpclient|java\/|libwww-perl|nikto|sqlmap)\b/i;
 
 export function extractClientIp(request: NextRequest): string {
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
   const fwd = request.headers.get("x-forwarded-for");
   if (fwd) {
-    const first = fwd.split(",")[0]?.trim();
-    if (first) return first;
+    // Nginx 在客户端自带列表右侧追加真实对端地址；左侧值不可信。
+    const parts = fwd.split(",").map((part) => part.trim()).filter(Boolean);
+    const last = parts.at(-1);
+    if (last) return last;
   }
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  return realIp || "127.0.0.1";
+  return "127.0.0.1";
 }
 
 export function isSuspiciousScraperUA(ua: string | null | undefined): boolean {
@@ -194,13 +197,20 @@ export async function guardBffRequest(
 
   const sessionToken = extractBearerOrSessionToken(request);
   const sigCookie = request.cookies.get(BFF_SIG_COOKIE)?.value;
-  const sigVerify = await verifyBffCookie(sigCookie);
+  let sigValid = false;
+  try {
+    sigValid = (await verifyBffCookie(sigCookie)).valid;
+  } catch (error) {
+    // 签名密钥缺失等配置异常 → 干净 403（而非 500）。
+    console.error("[bff] bp_bff_sig verification unavailable:", error);
+    sigValid = false;
+  }
 
-  if (!sigVerify.valid && !sessionToken) {
+  if (!sigValid) {
     return {
       ok: false,
       response: NextResponse.json(
-        { error: "缺少或已过期的安全会话签名，请刷新页面重试" },
+        { error: "缺少或已过期的页面安全签名，请刷新页面后重试" },
         { status: 403 },
       ),
     };
@@ -215,12 +225,10 @@ export async function guardBffRequest(
 
   const ip = extractClientIp(request);
   const isAuthed = Boolean(sessionToken);
-  const rpm = isAuthed
-    ? (options?.rpmAuth ?? BFF_AUTH_RPM)
-    : (options?.rpmAnon ?? BFF_ANON_RPM);
-  const rlKey = isAuthed
-    ? `bff:auth:${ip}`
-    : `bff:anon:${ip}:${sigVerify.nonce || "nosig"}`;
+  // 页面签名可由任何匿名 GET 领取，因此它不是身份凭证，也不能用来提升限额档位。
+  // 浏览器数据接口统一按 IP 计数，避免换 Cookie/nonce 重置桶。
+  const rpm = options?.rpmAnon ?? BFF_ANON_RPM;
+  const rlKey = `bff:ip:${ip}`;
   const rl = await checkSlidingWindowLimit(rlKey, rpm, 60);
   const headers = rateLimitHeaders(rl);
 

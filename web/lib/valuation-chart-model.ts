@@ -319,7 +319,7 @@ export interface DividendQuadrant {
 
 /**
  * 相对模式的四象限（x=PB 分位，y=股息率分位；50 为分界）。
- * 左下（低 PB 分位 + 高股息分位）最具吸引力。
+ * 左上（低 PB 分位 + 高股息分位）最具吸引力。
  */
 export const DIVIDEND_QUADRANTS: readonly DividendQuadrant[] = [
   { key: "cheap_high_yield", label: "低估值 · 高股息", note: "最具吸引力", tone: "success", xMin: 0, xMax: 50, yMin: 50, yMax: 100 },
@@ -417,7 +417,10 @@ export function buildMviTrendOption(
   const dates = usable.map((point) => point.as_of);
   const values = usable.map((point) => Number(point.mvi));
   return {
-    animation: false,
+    animation: true,
+    animationDuration: 320,
+    animationDurationUpdate: 280,
+    animationEasingUpdate: "cubicOut",
     grid: { left: 2, right: 4, top: 6, bottom: 4, containLabel: false },
     tooltip: {
       trigger: "axis",
@@ -484,7 +487,10 @@ export function buildMviOverlayOption(input: MviOverlayInput): Record<string, un
     .map((point) => [point.as_of, Number(point.mvi)]);
   const indexData = indexPoints.map((point) => [point.date, point.close]);
   return {
-    animation: false,
+    animation: true,
+    animationDuration: 320,
+    animationDurationUpdate: 280,
+    animationEasingUpdate: "cubicOut",
     grid: { left: 8, right: 16, top: 38, bottom: 22, containLabel: true },
     legend: {
       top: 2,
@@ -570,6 +576,23 @@ export interface ValuationPriceBandStats {
   mean: number | null;
   sd: number | null;
   sample_size: number;
+  /** 当前值分位（0~100），用于合并 hover；缺失时不显示。 */
+  pct?: number | null;
+}
+
+/**
+ * Valuation Band 语义色全部来自 chart-theme（禁止组件内写死 hex）：
+ * - 估值线 = palette[0]（sky 首色）
+ * - 收盘线（右轴）= subtext（灰色参照）
+ * - 均值线 = palette[2]（琥珀）· 中位数线 = palette[5]（蓝/青）
+ */
+function valuationBandColors(theme: ChartTheme) {
+  return {
+    valuation: theme.palette[0],
+    close: theme.subtext,
+    mean: theme.palette[2],
+    median: theme.palette[5] ?? theme.palette[0],
+  };
 }
 
 export interface ValuationPriceChartInput {
@@ -585,6 +608,8 @@ export interface ValuationPriceChartInput {
   /** 20~80 分位区间底色开关。 */
   showBandArea: boolean;
   theme: ChartTheme;
+  /** 是否启用过渡动画（prefers-reduced-motion 时关闭）。 */
+  animate?: boolean;
 }
 
 /**
@@ -594,7 +619,10 @@ export interface ValuationPriceChartInput {
 export function buildValuationPriceOption(
   input: ValuationPriceChartInput,
 ): Record<string, unknown> {
-  const { series, priceSeries, stats, metricLabel, unit, mode, sigma, showBandArea, theme } = input;
+  const {
+    series, priceSeries, stats, metricLabel, unit, mode, sigma, showBandArea, theme, animate = true,
+  } = input;
+  const { valuation: valuationColor, close: closeColor, mean: meanColor, median: medianColor } = valuationBandColors(theme);
   const dates = series.map((point) => point.trade_date);
   const values = series.map((point) => Number(point.value.toFixed(4)));
   const prices = alignPriceToDates(dates, priceSeries);
@@ -606,29 +634,28 @@ export function buildValuationPriceOption(
   const high = mode === "pct" ? num(stats?.p80) : mean != null && distance != null ? mean + distance : null;
   const refs = [
     { name: mode === "pct" ? "P20" : "−" + sigma + "σ", value: low, color: theme.up, type: "dashed" },
-    { name: "中位数", value: median, color: theme.subtext, type: "dotted" },
-    { name: "均值", value: mean, color: theme.palette[4], type: "dashed" },
+    { name: "中位数", value: median, color: medianColor, type: "dashed" },
+    { name: "均值", value: mean, color: meanColor, type: "dashed" },
     { name: mode === "pct" ? "P80" : "+" + sigma + "σ", value: high, color: theme.down, type: "dashed" },
   ].filter((line) => line.value != null);
   const hasPrice = prices.some((price) => price != null);
+  const priceCount = prices.filter((price) => price != null).length;
   const priceName = "指数收盘";
   const bandArea = showBandArea && low != null && high != null && high > low
-    ? { silent: true, data: [[{ yAxis: low, itemStyle: { color: withAlpha(theme.palette[0], 0.065) } }, { yAxis: high }]] }
+    ? { silent: true, data: [[{ yAxis: low, itemStyle: { color: withAlpha(valuationColor, 0.065) } }, { yAxis: high }]] }
     : undefined;
   const format = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2, minimumFractionDigits: 2 });
   const bounds = [...values, ...refs.map((line) => line.value!)];
   const min = Math.min(...bounds);
   const max = Math.max(...bounds);
   const pad = Math.max((max - min) * 0.07, Math.abs(min) * 0.005, 0.01);
-  const axis = {
-    type: "value", scale: true,
-    nameTextStyle: { color: theme.subtext, fontSize: 11 },
-    axisLabel: { color: theme.subtext, fontSize: 11, hideOverlap: true },
-  };
   return {
-    animation: false,
-    color: [theme.palette[0], theme.palette[2]],
-    grid: { left: 4, right: 8, top: 50, bottom: 8, containLabel: true },
+    animation: animate,
+    animationDuration: 320,
+    animationDurationUpdate: 280,
+    animationEasingUpdate: "cubicOut",
+    color: [valuationColor, closeColor],
+    grid: { left: 6, right: 10, top: 56, bottom: 10, containLabel: true },
     legend: {
       top: 2, left: "center", itemWidth: 18, itemHeight: 7, itemGap: 22,
       selectedMode: "multiple", textStyle: { color: theme.text, fontSize: 12 },
@@ -641,8 +668,8 @@ export function buildValuationPriceOption(
       textStyle: {
         color: theme.text, fontSize: 12, lineHeight: 20,
         rich: {
-          metric: { color: theme.palette[0], fontWeight: "bold" },
-          price: { color: theme.palette[2], fontWeight: "bold" },
+          metric: { color: valuationColor, fontWeight: "bold" },
+          price: { color: closeColor, fontWeight: "bold" },
         },
       },
       formatter: (params: Array<{ dataIndex?: number }>) => {
@@ -653,6 +680,8 @@ export function buildValuationPriceOption(
           dates[i],
           "{metric|●} " + metricLabel + "   " + format.format(values[i]) + unit,
           "{price|◆} " + priceName + "   " + (price == null ? "—" : format.format(price)),
+          ...(stats?.pct != null ? ["当前分位   " + Number(stats.pct).toFixed(1) + "%"] : []),
+          ...(sd != null ? ["标准差   " + format.format(sd) + unit] : []),
           ...refs.map((line) => line.name + "   " + format.format(line.value!) + unit),
         ].join("\n");
       },
@@ -665,33 +694,57 @@ export function buildValuationPriceOption(
     },
     yAxis: [
       {
-        ...axis,
+        type: "value", scale: true,
+        name: metricLabel + (unit === "%" ? "（%）" : "（倍）"),
+        nameLocation: "end",
+        nameGap: 12,
+        nameTextStyle: { color: valuationColor, fontSize: 11, fontWeight: 500, align: "left" },
         min: Number.isFinite(min) ? min - pad : undefined,
         max: Number.isFinite(max) ? max + pad : undefined,
         splitNumber: 5,
-        axisLabel: { ...axis.axisLabel, formatter: (v: number) => v.toFixed(2) + (unit === "%" ? "%" : "") },
+        axisLine: { show: true, lineStyle: { color: valuationColor } },
+        axisTick: { show: true, lineStyle: { color: valuationColor } },
+        axisLabel: {
+          color: valuationColor, fontSize: 11, hideOverlap: true,
+          formatter: (v: number) => v.toFixed(2) + (unit === "%" ? "%" : ""),
+        },
         splitLine: { lineStyle: { color: theme.splitLine } },
       },
-      { ...axis, show: hasPrice, splitLine: { show: false } },
+      {
+        type: "value", scale: true,
+        show: hasPrice,
+        name: hasPrice ? priceName : undefined,
+        nameLocation: "end",
+        nameGap: 12,
+        nameTextStyle: { color: closeColor, fontSize: 11, fontWeight: 500, align: "right" },
+        axisLine: { show: hasPrice, lineStyle: { color: closeColor } },
+        axisTick: { show: hasPrice, lineStyle: { color: closeColor } },
+        axisLabel: { color: closeColor, fontSize: 11, hideOverlap: true },
+        splitLine: { show: false },
+      },
     ],
     series: [
       {
         id: "valuation", name: metricLabel, type: "line", yAxisIndex: 0, data: values,
         showSymbol: dates.length === 1, symbol: "circle", symbolSize: 6,
-        lineStyle: { width: 2, color: theme.palette[0] },
+        lineStyle: { width: 2, color: valuationColor },
+        itemStyle: { color: valuationColor },
         markArea: bandArea,
         markLine: {
           silent: true, symbol: "none", label: { show: false },
           data: refs.map(({ name, value, color, type }) => ({
-            name, yAxis: value, lineStyle: { color, type, width: 1.1, opacity: 0.78 },
+            name, yAxis: value, lineStyle: { color, type, width: 1.1, opacity: 0.9 },
           })),
         },
       },
-      ...(hasPrice ? [{
-        id: "close", name: priceName, type: "line", yAxisIndex: 1, data: prices, connectNulls: false,
-        showSymbol: prices.filter((v) => v != null).length === 1, symbol: "diamond", symbolSize: 7,
-        lineStyle: { width: 1.6, color: theme.palette[2] },
-      }] : []),
+      {
+        id: "close", name: priceName, type: "line", yAxisIndex: 1,
+        data: hasPrice ? prices : [],
+        connectNulls: false,
+        showSymbol: priceCount === 1, symbol: "diamond", symbolSize: 7,
+        lineStyle: { width: 1.6, color: closeColor },
+        itemStyle: { color: closeColor },
+      },
     ],
   };
 }

@@ -216,7 +216,7 @@ def test_run_backlog_default_never_drops_expired_history_dates(monkeypatch: pyte
     monkeypatch.setattr(orch, "run_wave", lambda *a, **kw: called.append(kw))
     orch.run_backlog(now=now)
     assert dropped == [], "默认关闭时不得丢弃任何历史日期（否则留下永久空洞）"
-    assert [kw["trade_date"] for kw in called] == [old_date] * 3
+    assert [kw["trade_date"] for kw in called] == [old_date] * 2
 
 
 def test_run_backlog_explicit_max_age_drops_with_quality_alert(
@@ -245,9 +245,9 @@ def test_run_backlog_explicit_max_age_drops_with_quality_alert(
     called: list = []
     monkeypatch.setattr(orch, "run_wave", lambda *a, **kw: called.append(kw))
     orch.run_backlog(now=now)
-    assert dropped == [old_date] * 3
+    assert dropped == [old_date] * 2
     assert called == []
-    assert len(issues) == 3, "每次丢弃都必须写 quality issue 告警"
+    assert len(issues) == 2, "每次丢弃都必须写 quality issue 告警"
     assert all(issue.kind == "backlog_expired" for issue in issues)
     assert all(issue.severity == "error" for issue in issues)
     assert all(issue.trade_date == old_date for issue in issues)
@@ -277,7 +277,7 @@ def test_run_backlog_zero_max_age_disables_dropping(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(orch, "run_wave", lambda *a, **kw: called.append(kw))
     orch.run_backlog(now=now)
     assert dropped == []
-    assert len(called) == 3
+    assert len(called) == 2
 
 
 def test_db_coverage_filters_current_universe(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -366,3 +366,23 @@ def test_apply_backlog_reconcile_calls_health_helpers(monkeypatch: pytest.Monkey
     assert result["removed_purge_date_rows"] == 6
     assert {item[0] for item in calls} == {"prune", "purge"}
     assert {item[2] for item in calls} == {"bfq", "hfq"}
+
+
+def test_touch_backlog_date_updates_dataset_scope_row() -> None:
+    from bp_etl.health import touch_backlog_date
+
+    conn = FakeConn()
+    retry = datetime(2026, 11, 26, 16, 10, tzinfo=CN)
+    touch_backlog_date(conn, "fund_nav", D2, "nav", retry)
+    sql, params = conn.queries[-1]
+    assert "UPDATE bp_etl_backlog" in sql and "scope = 'dataset'" in sql
+    assert params == (retry, "fund_nav", D2, "nav")
+
+
+def test_stale_symbols_sql_compares_all_source_raw_against_clean() -> None:
+    sql = rqc.STALE_SYMBOLS_SQL
+    # raw 取 symbol 级全来源 max（JOIN 只按 symbol），clean 同样按 symbol 聚合后比较
+    assert "SELECT q.symbol, max(q.trade_date) AS raw_max" in sql
+    assert "ON c.symbol = q.symbol AND c.is_deleted = 0 AND c.managed_by IS NULL" in sql
+    assert "k.symbol = s.symbol" in sql and "s.raw_max > COALESCE(k.clean_max" in sql
+    assert "q.source = c.source" not in sql, "旧口径只比较配置 source 自己会漏掉 fallback 合并滞后"

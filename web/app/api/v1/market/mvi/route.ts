@@ -8,7 +8,7 @@ export async function GET(request: NextRequest) {
     const mvi = await queryValuationMvi(range, null);
     return {
       response: v1OkResponse(
-        { latest: mvi.latest, history: mvi.history },
+        { latest: mvi.latest, history: mvi.history, validation: mvi.validation },
         { rows: mvi.history.length, range: mvi.range, as_of: mvi.as_of },
         headers,
       ),

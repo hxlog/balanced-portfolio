@@ -71,3 +71,8 @@ _e2e.py
 
 # Playwright MCP 的截图/追踪/临时脚本产物
 .playwright-mcp
+
+# ===== 本地运行产物 =====
+pytest-of-*/
+var/
+web/AGENTS.md

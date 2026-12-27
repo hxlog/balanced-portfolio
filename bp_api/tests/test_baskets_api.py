@@ -22,6 +22,7 @@ from fastapi import FastAPI, HTTPException
 from bp_api import auth, baskets
 from bp_api.quant.basket import (
     DEFAULT_FEE_RATE,
+    DEFAULT_RISK_FREE,
     DEFAULT_SLIPPAGE_RATE,
     DEFAULT_STAMP_DUTY_RATE,
 )
@@ -80,6 +81,69 @@ def _row(
     }
 
 
+def _trusted_result(
+    basket_row: dict,
+    *,
+    nav: list[dict] | None = None,
+    weights: list[dict] | None = None,
+    metrics: dict | None = None,
+    **top_overrides,
+) -> dict:
+    parsed = baskets._recompute_params(
+        basket_row.get("params"), default_risk_free=DEFAULT_RISK_FREE
+    )
+    pairs = baskets._stored_asset_pairs(basket_row.get("assets"))
+    params_out = {
+        "method": basket_row["method"],
+        "lookback_days": parsed["lookback_days"],
+        "rebalance_band": parsed["rebalance_band"],
+        "risk_free": parsed["risk_free"],
+        "max_weight": parsed["max_weight"],
+        "start": parsed["start"].isoformat()[:10] if parsed["start"] else None,
+        "end": parsed["end"].isoformat()[:10] if parsed["end"] else None,
+        "asset_hash": baskets._compute_asset_hash(pairs),
+        "fee_rate": parsed["fee_rate"],
+        "slippage_rate": parsed["slippage_rate"],
+        "stamp_duty_rate": parsed["stamp_duty_rate"],
+        "risk_budget": parsed["risk_budget"],
+    }
+    base_nav = (
+        nav
+        if nav is not None
+        else [{"trade_date": "2026-11-26", "nav": 1.0, "ret": 0.0}]
+    )
+    base_weights = (
+        weights
+        if weights is not None
+        else [
+            {"symbol": symbol, "source": source, "weight": 1.0 / len(pairs)}
+            for symbol, source in pairs
+        ]
+    )
+    result = {
+        "generated_by": baskets._SERVER_GENERATED_BY,
+        "schema_version": baskets._RESULT_SCHEMA_VERSION,
+        "method": basket_row["method"],
+        "params": params_out,
+        "as_of": base_nav[-1]["trade_date"] if base_nav else None,
+        "computed_at": "2026-11-27T00:00:00+00:00",
+        "annualized_return": 0.1,
+        "annualized_vol": 0.2,
+        "max_drawdown": -0.15,
+        "sharpe": 1.2,
+        "sortino": 1.5,
+        "calmar": 0.7,
+        "n_obs": len(base_nav),
+        "metrics": metrics
+        if metrics is not None
+        else {"annualized_return": 0.1, "max_drawdown": -0.15, "sharpe": 1.2},
+        "nav": base_nav,
+        "weights": base_weights,
+    }
+    result.update(top_overrides)
+    return result
+
+
 class _State:
     def __init__(self, rows: list[dict]) -> None:
         self.rows = rows
@@ -106,10 +170,7 @@ class _FakeCursor:
         match = re.search(r"SELECT (.+?) FROM bp_basket", sql, re.S)
         select = match.group(1) if match else ", ".join(_COLUMNS)
         raw_columns = [c.strip() for c in select.split(",")]
-        # 列表查询用 `latest_result - 'nav' AS latest_result` 裁剪体积：
-        # 列名取 AS 后的别名，并在取行值时去掉 nav（模拟 PG 的 JSONB 运算符）。
         columns = [c.rsplit(" AS ", 1)[-1].strip() for c in raw_columns]
-        strip_nav = "latest_result - 'nav'" in select
         self.description = [SimpleNamespace(name=col) for col in columns]
         if "WHERE basket_id = %s" in sql:
             target = next((row for row in state.rows if row["basket_id"] == params[0]), None)
@@ -141,13 +202,8 @@ class _FakeCursor:
             )
         elif "ORDER BY updated_at DESC" in sql:
             selected = sorted(selected, key=lambda r: (-r["updated_at"].timestamp(), -r["basket_id"]))
-        def value_for(row, col):
-            value = row.get(col)
-            if strip_nav and col == "latest_result" and isinstance(value, dict):
-                return {k: v for k, v in value.items() if k != "nav"}
-            return value
 
-        self._rows = [tuple(value_for(row, col) for col in columns) for row in selected]
+        self._rows = [tuple(row.get(col) for col in columns) for row in selected]
 
     def execute(self, sql: str, params=None) -> None:
         text = " ".join(str(sql).split())
@@ -267,6 +323,7 @@ def _bind(monkeypatch, state: _State, panel: pd.DataFrame | None = None) -> _Fak
 
         def fake_load(c, pairs):
             return panel.copy()
+
         monkeypatch.setattr(baskets.repo, "load_price_panel", fake_load)
     return conn
 
@@ -299,6 +356,7 @@ def test_can_edit_demo_is_admin_only_but_own_private_editable():
     demo = _row(1, owner=1, is_demo=True)  # 即便 owner 是普通用户，示例也不可改
     private = _row(2, owner=1)
     assert baskets._can_edit(demo, None) is False
+    assert baskets._can_edit(demo, USER1) is False
     assert baskets._can_edit(demo, USER1) is False
     assert baskets._can_edit(demo, ADMIN) is True
     assert baskets._can_edit(private, USER1) is True
@@ -361,25 +419,26 @@ def test_list_rows_include_is_demo_and_display_order(routes, monkeypatch):
     assert demo["display_order"] == 0
 
 
-def test_list_strips_nav_but_detail_keeps_full_latest_result(routes, monkeypatch):
-    """列表接口 SELECT latest_result - 'nav' 减小体积；详情保留完整 nav 供还原曲线。"""
-    result = {
-        "annualized_return": 0.1,
-        "sharpe": 1.2,
-        "nav": [{"trade_date": "2026-11-26", "nav": 1.0, "ret": 0.0}],
-    }
-    state = _State(
-        [_row(1, owner=None, name="示例A", is_demo=True, latest_result=dict(result))]
-    )
+def test_list_returns_compact_latest_result_but_detail_keeps_full(routes, monkeypatch):
+    """列表返回紧凑的 latest_result（nav<=96），详情保留完整服务端结果。"""
+    nav = [
+        {"trade_date": str(d.date()), "nav": 1.0 + i / 1000.0, "ret": 0.001}
+        for i, d in enumerate(pd.bdate_range("2025-01-01", periods=150))
+    ]
+    state = _State([_row(1, owner=None, name="示例A", is_demo=True)])
+    result = _trusted_result(state.rows[0], nav=nav)
+    state.rows[0]["latest_result"] = result
     _bind(monkeypatch, state)
 
     listed = routes[("/api/baskets", "GET")](None, None)["data"][0]["latest_result"]
-    assert "nav" not in listed
-    assert listed["annualized_return"] == 0.1
-    assert any("latest_result - 'nav'" in sql for sql, _ in state.queries)
+    assert listed is not None
+    assert len(listed["nav"]) <= baskets._LIST_NAV_MAX_POINTS
+    assert listed["nav"][0]["trade_date"] == nav[0]["trade_date"]
+    assert listed["nav"][-1]["trade_date"] == nav[-1]["trade_date"]
+    assert any("latest_result - 'nav'" not in sql for sql, _ in state.queries)
 
     detail = routes[("/api/baskets/{basket_id}", "GET")](1, None)["data"]
-    assert detail["latest_result"]["nav"] == result["nav"]
+    assert detail["latest_result"]["nav"] == nav
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +465,8 @@ def test_copy_requires_login_dependency(routes):
 
 def test_copy_demo_creates_private_copy_for_logged_in_user(routes, monkeypatch):
     state = _state()
-    state.rows[0]["latest_result"] = {"annualized_return": 0.1}
+    legacy_result = {"annualized_return": 0.1}
+    state.rows[0]["latest_result"] = legacy_result
     _bind(monkeypatch, state)
     body = routes[("/api/baskets/{basket_id}/copy", "POST")](1, None, USER1)
     new_id = body["data"]["basket_id"]
@@ -414,7 +474,9 @@ def test_copy_demo_creates_private_copy_for_logged_in_user(routes, monkeypatch):
     assert created["owner_user_id"] == USER1.user_id
     assert created["is_demo"] is False
     assert created["assets"] == state.rows[0]["assets"]
-    assert created["latest_result"] == {"annualized_return": 0.1}
+    # 遗留客户端数据不复制到新篮子；源行本身也不被盲删
+    assert created["latest_result"] is None
+    assert state.rows[0]["latest_result"] == legacy_result
     assert state.commits >= 1
 
 
@@ -437,6 +499,11 @@ def test_update_demo_by_non_admin_owner_forbidden_admin_allowed(routes, monkeypa
 def test_update_demo_latest_result_rejected_until_recompute(routes, monkeypatch):
     state = _State([_row(1, owner=None, is_demo=True)])
     _bind(monkeypatch, state)
+
+    def fail(conn, pairs):
+        raise ValueError("600519@etl_a_stock 无清洗行情数据, 请先运行 ingest/clean")
+
+    monkeypatch.setattr(baskets.repo, "load_price_panel", fail)
     patch_ep = routes[("/api/baskets/{basket_id}", "PATCH")]
     payload = baskets.BasketUpdateIn(latest_result={"annualized_return": 99.0})
     with pytest.raises(HTTPException) as exc:
@@ -462,7 +529,7 @@ def test_create_ignores_client_supplied_latest_result(routes, monkeypatch):
 
 
 def test_patch_demo_definition_change_clears_latest_result(routes, monkeypatch):
-    """P2：示例篮子定义变更后旧 latest_result 置 NULL；仅改名不清空。"""
+    """定义变更后旧 latest_result 置 NULL；仅改名不清空。"""
     existing = {"annualized_return": 0.1}
     state = _State([_row(1, owner=None, is_demo=True, latest_result=dict(existing))])
     _bind(monkeypatch, state)
@@ -477,6 +544,8 @@ def test_patch_demo_definition_change_clears_latest_result(routes, monkeypatch):
     _bind(monkeypatch, state2)
     patch_ep(1, baskets.BasketUpdateIn(name="仅改名"), ADMIN)
     assert state2.rows[0]["latest_result"] == existing
+
+
 def test_update_own_private_basket_allowed(routes, monkeypatch):
     state = _State([_row(2, owner=USER1.user_id)])
     _bind(monkeypatch, state)
@@ -501,10 +570,10 @@ def test_delete_demo_non_admin_forbidden_admin_allowed(routes, monkeypatch):
 # ---------------------------------------------------------------------------
 # 5. 服务端重算
 # ---------------------------------------------------------------------------
-def test_recompute_declares_super_admin_dependency(routes):
+def test_recompute_declares_require_user_dependency(routes):
     signature = inspect.signature(routes[("/api/baskets/{basket_id}/recompute", "POST")])
     dependency = signature.parameters["user"].default
-    assert getattr(dependency, "dependency", None) is auth.require_super_admin
+    assert getattr(dependency, "dependency", None) is auth.require_user
 
 
 def _recompute_state() -> _State:
@@ -528,6 +597,8 @@ def test_recompute_writes_latest_result_from_server_side_backtest(routes, monkey
     assert isinstance(summary["max_drawdown"], float)
     assert isinstance(summary["sharpe"], float)
     assert summary["method"] == "risk_parity"
+    assert summary["generated_by"] == baskets._SERVER_GENERATED_BY
+    assert summary["schema_version"] == baskets._RESULT_SCHEMA_VERSION
     assert summary["n_obs"] > 100
     assert len(summary["nav"]) > 100
     # 7 项诊断指标（扣费后口径）+ 费用参数随 latest_result 落库

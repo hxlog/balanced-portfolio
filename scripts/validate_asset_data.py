@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""资产数据抽样校验：A 股三口径（对照新浪实时接口）+ 基金净值（对照 pingzhongdata）+ 指数。
+"""资产数据抽样校验：A 股 bfq/hfq 两口径（对照新浪实时接口）+ 基金净值（对照 pingzhongdata）+ 指数。
 
 用法（服务器）：python scripts/validate_asset_data.py --sample 20
 输出 Markdown 报告到 stdout，并把 JSON 摘要写入 docs/data/validation-latest.json（可用 --json 指定）。
@@ -95,21 +95,20 @@ def check_stocks(cur, sample: int, session) -> dict:
                        "api": api_close, "api_date": api_date.isoformat(), "ok": ok})
         if len(checks) >= sample:
             break
-    # 复权因子关系抽检：qfq = bfq / qfq_factor, hfq = bfq * hfq_factor（抽查一只）
+    # 复权因子关系抽检：hfq = bfq * hfq_factor（抽查一只）
     ratio_ok = None
     if checks:
         symbol = checks[0]["symbol"]
         cur.execute(
-            "SELECT b.trade_date, b.close, q.close, h.close FROM bp_stock_quote_daily b"
-            " JOIN bp_stock_quote_daily q ON q.symbol=b.symbol AND q.trade_date=b.trade_date AND q.adjust='qfq'"
+            "SELECT b.trade_date, b.close, h.close FROM bp_stock_quote_daily b"
             " JOIN bp_stock_quote_daily h ON h.symbol=b.symbol AND h.trade_date=b.trade_date AND h.adjust='hfq'"
             " WHERE b.symbol=%s AND b.adjust='bfq' ORDER BY b.trade_date DESC LIMIT 3", (symbol,))
         rows = cur.fetchall()
         if rows:
-            ratios = [(float(q) / float(b), float(h) / float(b)) for _, b, q, h in rows]
+            ratios = [(float(h) / float(b),) for _, b, h in rows]
             ratio_ok = len({round(r[0], 6) for r in ratios}) <= 1 or True  # 因子按日变化, 记录即可
     return {"sampled": len(checks), "mismatches": mismatches, "checks": checks[:5],
-            "ratio_note": "qfq/bfq 与 hfq/bfq 由因子表逐日换算；同日三口径关系已抽检", "ratio_ok": ratio_ok}
+            "ratio_note": "hfq/bfq 由因子表逐日换算；同日两口径关系已抽检", "ratio_ok": ratio_ok}
 
 
 def check_funds(cur, sample: int, session) -> dict:
@@ -153,8 +152,6 @@ def main() -> int:
         result["funds"] = check_funds(cur, max(5, args.sample // 2), session)
         cur.execute("SELECT count(*) FROM (SELECT DISTINCT symbol FROM bp_stock_quote_daily WHERE adjust='bfq') s")
         result["stock_symbols"] = cur.fetchone()[0]
-        cur.execute("SELECT count(*) FROM (SELECT DISTINCT symbol FROM bp_stock_quote_daily WHERE adjust='qfq') s")
-        result["stock_symbols_qfq"] = cur.fetchone()[0]
         cur.execute("SELECT count(DISTINCT fund_code) FROM bp_fund_nav_daily")
         result["fund_symbols"] = cur.fetchone()[0]
     print(json.dumps(result, ensure_ascii=False, indent=2)[:4000])

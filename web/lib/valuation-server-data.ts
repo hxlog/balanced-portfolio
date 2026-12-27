@@ -55,12 +55,16 @@ async function serverJson(path: string): Promise<unknown | null> {
   }
 }
 
+export type MviServerStatus = "ok" | "unpublished" | "unavailable";
+
 export interface ValuationHomeData {
   rows: IndexQuoteRow[];
   proxies: BroadProxyCard[];
   /** 默认指数 × 4 指标的历史序列（首屏指标切换零请求）。 */
   histories: Partial<Record<ValuationMetric, ValuationHistory>>;
   mvi: MviInfo | null;
+  /** 区分「读取失败/不可用」与「已发布视图为空（未通过门禁）」：前者不得误报为未通过检验。 */
+  mviStatus: MviServerStatus;
   /** 降级/失败标记（仅用于日志；UI 不伪造数据）。 */
   degraded: string[];
 }
@@ -130,14 +134,39 @@ async function loadProxies(
   return [];
 }
 
-async function loadMvi(degraded: string[]): Promise<MviInfo | null> {
+function classifyMviPayload(payload: unknown): "ok" | "unpublished" | "unavailable" {
+  if (!payload || typeof payload !== "object") return "unavailable";
+  const data = (payload as { data?: unknown }).data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return "unavailable";
+  const body = data as Record<string, unknown>;
+  if (
+    body.latest === null &&
+    Array.isArray(body.history) &&
+    body.history.length === 0 &&
+    body.validation === null
+  ) {
+    return "unpublished";
+  }
+  return "ok";
+}
+
+async function loadMvi(
+  degraded: string[],
+): Promise<{ mvi: MviInfo | null; status: MviServerStatus }> {
   // 未通过样本外检验的 MVI 在 Python 端已折叠为空，旧周频表不作降级。
   const payload = await serverJson("/api/valuation/published-mvi?range=5y");
+  if (payload == null) {
+    degraded.push("mvi_unavailable");
+    return { mvi: null, status: "unavailable" };
+  }
   const parsed = mapMviPayload(payload);
-  if (parsed?.latest) return parsed;
-  degraded.push("mvi_v1_unavailable");
-  degraded.push("mvi_missing");
-  return null;
+  if (parsed?.latest) return { mvi: parsed, status: "ok" };
+  if (classifyMviPayload(payload) === "unpublished") {
+    degraded.push("mvi_missing");
+    return { mvi: null, status: "unpublished" };
+  }
+  degraded.push("mvi_unavailable");
+  return { mvi: null, status: "unavailable" };
 }
 
 async function loadHistories(
@@ -169,10 +198,17 @@ export async function getValuationHomeData(options: {
 }): Promise<ValuationHomeData> {
   const degraded: string[] = [];
   const rows = await loadSnapshot(options.window, options.metric, degraded);
-  const [proxies, mvi, histories] = await Promise.all([
+  const [proxies, mviResult, histories] = await Promise.all([
     loadProxies(rows, options.window, degraded),
     loadMvi(degraded),
     loadHistories(options.window, degraded),
   ]);
-  return { rows, proxies, histories, mvi, degraded };
+  return {
+    rows,
+    proxies,
+    histories,
+    mvi: mviResult.mvi,
+    mviStatus: mviResult.status,
+    degraded,
+  };
 }

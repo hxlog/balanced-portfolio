@@ -54,23 +54,25 @@ DEFAULT_PURGE_BEFORE_DAYS = 30
 # 查询：raw 比 clean 新的 legacy symbol
 # ---------------------------------------------------------------------------
 STALE_SYMBOLS_SQL = """
-SELECT q.symbol,
-       max(q.trade_date) AS raw_max,
-       max(k.trade_date) AS clean_max
-FROM bp_index_quote_daily q
-JOIN bp_index_config c
-  ON c.symbol = q.symbol AND c.source = q.source
- AND c.is_deleted = 0 AND c.managed_by IS NULL
+SELECT s.symbol, s.raw_max, k.clean_max
+FROM (
+    SELECT q.symbol, max(q.trade_date) AS raw_max
+    FROM bp_index_quote_daily q
+    JOIN bp_index_config c
+      ON c.symbol = q.symbol AND c.is_deleted = 0 AND c.managed_by IS NULL
+    WHERE q.adjust = COALESCE(c.adjust, 'bfq') AND q.trade_date >= %(since)s
+    GROUP BY q.symbol
+) s
 LEFT JOIN (
-    SELECT symbol, max(trade_date) AS trade_date
-    FROM bp_quote_clean
-    WHERE trade_date >= %(since)s
-    GROUP BY symbol
-) k ON k.symbol = q.symbol
-WHERE q.trade_date >= %(since)s
-GROUP BY q.symbol
-HAVING max(q.trade_date) > COALESCE(max(k.trade_date), DATE '1900-01-01')
-ORDER BY q.symbol
+    SELECT k.symbol, max(k.trade_date) AS clean_max
+    FROM bp_quote_clean k
+    JOIN bp_index_config c
+      ON c.symbol = k.symbol AND c.is_deleted = 0 AND c.managed_by IS NULL
+    WHERE k.adjust = COALESCE(c.adjust, 'bfq') AND k.trade_date >= %(since)s
+    GROUP BY k.symbol
+) k ON k.symbol = s.symbol
+WHERE s.raw_max > COALESCE(k.clean_max, DATE '1900-01-01')
+ORDER BY s.symbol
 LIMIT %(limit)s
 """.strip()
 
@@ -81,7 +83,13 @@ def find_stale_symbols(
     since: date,
     limit: int = 5000,
 ) -> list[dict[str, Any]]:
-    """找出 raw 行情比 clean 新的 legacy 配置 symbol（按 raw 最大日期倒序）。"""
+    """找出 raw 行情比 clean 新的 legacy 配置 symbol。
+
+    口径：symbol 级 raw 最新日（bp_index_quote_daily 全来源——清洗 _load_raw 会把同表
+    其它来源的增量合并进配置 source 的 clean）vs clean 最新日（配置 adjust 的 legacy
+    target）。旧 SQL 只比较配置 source 自己的 raw（东财停更在 12-03 时恒 ≤ clean），
+    会漏掉 clean 实际落后于其它来源（如 000905 停在 12-23）的 symbol。
+    """
     with conn.cursor() as cur:
         cur.execute(STALE_SYMBOLS_SQL, {"since": since, "limit": limit})
         rows = cur.fetchall()

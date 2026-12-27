@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""P3 规模化验证：为多只 A 股补齐三复权口径（bfq/qfq/hfq）并清洗 hfq。"""
+"""P3 规模化验证：为多只 A 股补齐 bfq/hfq 两复权口径并清洗 hfq。"""
 import sys
 sys.path.insert(0, "/opt/balanced-portfolio")
 sys.stdout.reconfigure(encoding="utf-8")
@@ -33,7 +33,7 @@ with connect(app.db) as conn, conn.cursor() as cur:
                 adjust = excluded.adjust,
                 is_selectable = true
             """,
-            (symbol, "stock_sina", name, "stock", ["bfq", "qfq", "hfq"], "hfq", "CNY"),
+            (symbol, "stock_sina", name, "stock", ["bfq", "hfq"], "hfq", "CNY"),
         )
     conn.commit()
 print("configs ready:", list(STOCKS), flush=True)

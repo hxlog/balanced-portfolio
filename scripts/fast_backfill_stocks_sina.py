@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""服务器侧快速 A 股回填（新浪原始行情 + hfq/qfq 因子，3 请求/只）。
+"""服务器侧快速 A 股回填（新浪原始行情 + hfq 因子，2 请求/只）。
 
-bbfq = 原始价；hfq = 原始价 × hfq 因子；qfq = 原始价 ÷ qfq 因子（与 akshare 口径一致）。
+bfq = 原始价；hfq = 原始价 × hfq 因子。
 
 用法（服务器）：
   python scripts/fast_backfill_stocks_sina.py --years 6 --threads 12
-断点续跑：跳过已有全部三口径数据的 symbol。
+断点续跑：跳过已有 bfq+hfq 两口径数据的 symbol。
 """
 from __future__ import annotations
 
@@ -142,7 +142,6 @@ def main() -> int:
         universe = [(r[0], r[1]) for r in cur.fetchall()]
         cur.execute(
             "SELECT symbol FROM bp_stock_quote_daily WHERE adjust='bfq'"
-            " AND symbol IN (SELECT symbol FROM bp_stock_quote_daily WHERE adjust='qfq')"
             " AND symbol IN (SELECT symbol FROM bp_stock_quote_daily WHERE adjust='hfq')"
         )
         done = {row[0] for row in cur.fetchall()}
@@ -160,14 +159,11 @@ def main() -> int:
             if not raw:
                 raise RuntimeError("empty raw")
             hfq = fetch_factors(session, symbol, "hfq")
-            qfq = fetch_factors(session, symbol, "qfq")
-            series = {"bfq": [], "hfq": [], "qfq": []}
+            series = {"bfq": [], "hfq": []}
             for (day, open_, high, low, close_, volume) in raw:
                 hf = factor_at(hfq, day)
-                qf = factor_at(qfq, day) or 1.0
                 series["bfq"].append((day, open_, high, low, close_, volume))
                 series["hfq"].append((day, open_ * hf, high * hf, low * hf, close_ * hf, volume))
-                series["qfq"].append((day, open_ / qf, high / qf, low / qf, close_ / qf, volume))
             payload = []
             for adjust, rows in series.items():
                 previous = None

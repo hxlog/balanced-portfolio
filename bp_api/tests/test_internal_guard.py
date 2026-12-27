@@ -236,3 +236,159 @@ def test_stocks_search_parameterized(monkeypatch):
     resp = client.get("/api/stocks/search", params={"q": "600", "industry": "银行", "limit": 10})
     assert resp.status_code == 200
     assert resp.json()["meta"]["limit"] == 10
+
+
+def test_internal_guard_also_covers_docs_openapi_paths():
+    """文档/OpenAPI 端点不属于 /api/，但守卫启用时同样要求内部密钥（纵深防御）。"""
+    assert internal_guard.should_enforce("/docs") is True
+    assert internal_guard.should_enforce("/docs/oauth2-redirect") is True
+    assert internal_guard.should_enforce("/redoc") is True
+    assert internal_guard.should_enforce("/openapi.json") is True
+    assert internal_guard.should_enforce("/") is False
+    assert internal_guard.should_enforce("/api/health") is False
+
+
+def test_login_wrong_totp_is_counted_and_redis_failure_falls_back(monkeypatch):
+    """错误 TOTP 计入失败计数；Redis 不可用（incr 返回 0）时进程内兜底计数，不 fail-open。"""
+    from fastapi import HTTPException
+
+    from bp_api import auth
+
+    monkeypatch.setattr(auth, "authenticate", lambda email, password: True)
+    monkeypatch.setattr(auth.cache, "incr_with_ttl", lambda key, ttl: 0)
+    auth._LOGIN_FAIL_FALLBACK.clear()
+
+    totp_secret = auth.pyotp.random_base32()
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self._sql = sql
+
+        def fetchone(self):
+            return (True, totp_secret)
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _fake_conn():
+        yield _Conn()
+
+    monkeypatch.setattr(auth.db, "get_conn", _fake_conn)
+    monkeypatch.setattr(auth, "_has_bp_user", lambda conn: True)
+
+    codes = []
+    for _ in range(11):
+        try:
+            auth.authenticate_login("u@example.com", "pw", ip="1.2.3.4", otp_code="000000")
+        except HTTPException as exc:
+            codes.append(exc.status_code)
+    assert codes.count(429) >= 1
+    assert auth._LOGIN_FAIL_FALLBACK.get("login:fail:otp:u@example.com", (0, 0))[0] >= 11
+
+
+def _patch_totp_login_env(monkeypatch, auth, totp_secret):
+    """公共桩：密码恒通过 + Redis 不可用（走进程内兜底）+ 假 DB 返回 TOTP 配置。"""
+    from contextlib import contextmanager
+
+    monkeypatch.setattr(auth, "authenticate", lambda email, password: True)
+    monkeypatch.setattr(auth.cache, "incr_with_ttl", lambda key, ttl: 0)
+    auth._LOGIN_FAIL_FALLBACK.clear()
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self._sql = sql
+
+        def fetchone(self):
+            return (True, totp_secret)
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+    @contextmanager
+    def _fake_conn():
+        yield _Conn()
+
+    monkeypatch.setattr(auth.db, "get_conn", _fake_conn)
+    monkeypatch.setattr(auth, "_has_bp_user", lambda conn: True)
+
+
+def test_login_totp_valid_code_is_blocked_after_threshold(monkeypatch):
+    """11 次错误 TOTP 后，即使提交当前有效的动态码也应直接 429，不再进入 verify。"""
+    from fastapi import HTTPException
+
+    from bp_api import auth
+
+    totp_secret = auth.pyotp.random_base32()
+    _patch_totp_login_env(monkeypatch, auth, totp_secret)
+
+    for _ in range(11):
+        try:
+            auth.authenticate_login("u@example.com", "pw", ip="1.2.3.4", otp_code="000000")
+        except HTTPException as exc:
+            assert exc.status_code in (401, 429)
+
+    calls = []
+    real_verify = auth.pyotp.TOTP.verify
+
+    def spy_verify(self, *args, **kwargs):
+        calls.append(1)
+        return real_verify(self, *args, **kwargs)
+
+    monkeypatch.setattr(auth.pyotp.TOTP, "verify", spy_verify)
+    valid_code = auth.pyotp.TOTP(totp_secret).now()
+    with pytest.raises(HTTPException) as excinfo:
+        auth.authenticate_login("u@example.com", "pw", ip="1.2.3.4", otp_code=valid_code)
+    assert excinfo.value.status_code == 429
+    assert calls == []
+
+
+def test_login_password_attempts_are_gated_before_bcrypt_when_over_limit(monkeypatch):
+    """邮箱失败计数超限后，不再调用 authenticate（bcrypt），即使密码正确也 429。"""
+    from fastapi import HTTPException
+
+    from bp_api import auth
+
+    monkeypatch.setattr(auth.cache, "incr_with_ttl", lambda key, ttl: 0)
+    monkeypatch.setattr(auth.cache, "get_count", lambda key: 0)
+    monkeypatch.setattr(auth, "authenticate", lambda email, password: False)
+    auth._LOGIN_FAIL_FALLBACK.clear()
+
+    for _ in range(11):
+        with pytest.raises(HTTPException) as excinfo:
+            auth.authenticate_login("v@example.com", "wrong", ip="9.9.9.9")
+        assert excinfo.value.status_code in (401, 429)
+
+    calls = []
+    monkeypatch.setattr(
+        auth, "authenticate", lambda email, password: calls.append(1) or True
+    )
+    with pytest.raises(HTTPException) as excinfo:
+        auth.authenticate_login("v@example.com", "correct", ip="9.9.9.9")
+    assert excinfo.value.status_code == 429
+    assert calls == []
+
+
+def test_cors_origins_sanitizer_drops_wildcard_and_invalid_entries():
+    from bp_api import main
+
+    assert main._sanitize_cors_origins(
+        ["*", "https://xushilu.com", " http://localhost:3000 ", "ftp://bad", "", "https://*.xushilu.com"]
+    ) == ["https://xushilu.com", "http://localhost:3000"]
+    assert main._sanitize_cors_origins(["*"]) == []

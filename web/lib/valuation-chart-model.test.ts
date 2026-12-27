@@ -314,12 +314,33 @@ describe("估值 × 点位双轴图", () => {
     expect(series).toHaveLength(2);
     expect(series[0].yAxisIndex).toBe(0);
     expect(series[1].yAxisIndex).toBe(1);
+    const valuationColor = (series[0].lineStyle as { color: string }).color;
+    const priceColor = (series[1].lineStyle as { color: string }).color;
+    expect(valuationColor).not.toBe(priceColor);
+    const axes = option.yAxis as Array<{ axisLabel: { color: string } }>;
+    expect(axes[0].axisLabel.color).toBe(valuationColor);
+    expect(axes[1].axisLabel.color).toBe(priceColor);
     const markLine = series[0].markLine as Record<string, unknown>;
-    expect((markLine.data as { yAxis: number }[]).map((line) => line.yAxis).sort()).toEqual([10.2, 11.7, 11.8, 13.1]);
+    const markLines = markLine.data as Array<{
+      name?: string;
+      yAxis: number;
+      lineStyle?: { color?: string; type?: string };
+    }>;
+    expect(markLines.map((line) => line.yAxis).sort()).toEqual([10.2, 11.7, 11.8, 13.1]);
+    const medianLine = markLines.find((line) => line.name === "中位数")!;
+    const meanLine = markLines.find((line) => line.name === "均值")!;
+    expect(medianLine.lineStyle?.type).toBe("dashed");
+    expect(meanLine.lineStyle?.type).toBe("dashed");
+    // 治理口径：黄色虚线均值线 + 蓝色虚线中位数线（颜色均来自 chart-theme，不再相同）。
+    expect(meanLine.lineStyle?.color).toBe(theme.palette[2]);
+    expect(medianLine.lineStyle?.color).toBe(theme.palette[5]);
+    expect(medianLine.lineStyle?.color).not.toBe(meanLine.lineStyle?.color);
+    expect(valuationColor).toBe(theme.palette[0]);
+    expect(priceColor).toBe(theme.subtext);
     expect((series[0].markArea as Record<string, unknown[]>).data).toHaveLength(1);
   });
 
-  it("分位带底色开关关闭时无 markArea；无点位数据时只留估值线", () => {
+  it("分位带底色开关关闭时无 markArea；无点位数据时收盘系列保留空占位", () => {
     const base = {
       series: [{ trade_date: "2024-01-01", value: 11.2 }],
       stats: { p20: 10.2, p50: 11.7, p80: 13.1, mean: 11.8, sd: 1.1, sample_size: 260 },
@@ -331,8 +352,9 @@ describe("估值 × 点位双轴图", () => {
     };
     const noBand = buildValuationPriceOption({ ...base, priceSeries: [], showBandArea: false });
     const series = noBand.series as Array<Record<string, unknown>>;
-    expect(series).toHaveLength(1);
+    expect(series).toHaveLength(2);
     expect(series[0].markArea).toBeUndefined();
+    expect(series[1].data).toEqual([]);
 
     const withPrice = buildValuationPriceOption({
       ...base,
@@ -391,6 +413,15 @@ describe("估值对比口径", () => {
       row({ index_code: "B", name: "B", industry: "银行", pe_percentile_3y: 20, pb_percentile_3y: 50 }),
       row({ index_code: "C", name: "C", industry: "银行", pe_percentile_3y: 91, pb_percentile_3y: null }),
       row({ index_code: "D", name: "D", industry: "食品", pe_percentile_3y: null, pb_percentile_3y: 91 }),
+      row({
+        index_code: "E",
+        name: "E",
+        industry: "食品",
+        pe_percentile: 5,
+        pb_percentile: 5,
+        pe_percentile_3y: null,
+        pb_percentile_3y: null,
+      }),
     ];
     expect(industryHeatmap(rows)).toEqual([
       { industry: "银行", score: 35, pe: 10, pb: 60, n: 2 },
@@ -431,7 +462,7 @@ describe("估值对比口径", () => {
     const option = buildValuationPriceOption({
       series: [{ trade_date: "2026-11-26", value: 2 }, { trade_date: "2026-11-27", value: 0 }],
       priceSeries: [{ trade_date: "2026-11-26", close: 3900 }],
-      stats: { p20: 1, p50: 2.2, p80: 3, mean: 2, sd: 0.5, sample_size: 242 },
+      stats: { p20: 1, p50: 2.2, p80: 3, mean: 2, sd: 0.5, sample_size: 242, pct: 42.5 },
       metricLabel: "风险溢价", unit: "%", mode: "sd", sigma: 2, showBandArea: true, theme,
     });
     const lines = option.series as Array<{ name: string; data: unknown[]; markLine: { data: { yAxis: number }[] } }>;
@@ -439,7 +470,10 @@ describe("估值对比口径", () => {
     expect(lines[1].data).toEqual([3900, null]);
     expect(lines[0].markLine.data.map((line) => line.yAxis).sort()).toEqual([1, 2, 2.2, 3]);
     const format = (option.tooltip as { formatter: (v: Array<{ dataIndex: number }>) => string }).formatter;
-    for (const part of ["2026-11-26", "2.00%", "指数收盘", "3,900", "均值", "中位数"]) {
+    for (const part of [
+      "2026-11-26", "2.00%", "指数收盘", "3,900", "当前分位", "42.5%",
+      "标准差", "0.50%", "均值", "中位数",
+    ]) {
       expect(format([{ dataIndex: 0 }])).toContain(part);
     }
     const missing = format([{ dataIndex: 1 }]);

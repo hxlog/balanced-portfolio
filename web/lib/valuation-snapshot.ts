@@ -148,7 +148,9 @@ export function mapBandHistories(code: string, window: PercentileWindow, raw: un
     });
     const stats = (data.stats as Record<string, unknown> | null)?.[metric] ?? null;
     const history = mapValuationHistory(code, { data: { series, stats } }, metric, window);
-    histories[metric] = { ...history, truncated: meta.truncated === true };
+    if (history.series.length > 0 || history.stats) {
+      histories[metric] = { ...history, truncated: meta.truncated === true };
+    }
   }
   return histories;
 }
@@ -179,6 +181,23 @@ const publishedPoint = z.object({
   valuation_score: score.nullable(),
   risk_score: score.nullable(),
 });
+const stabilityBlock = z.object({
+  blocks: z.number().int().nullish(),
+  mvi_mean_ic: z.number().nullish(),
+  valuation_mean_ic: z.number().nullish(),
+  risk_mean_ic: z.number().nullish(),
+  risk_mdd_mean_ic: z.number().nullish(),
+});
+const mviWeights = z.object({
+  mvi_valuation_weight: z.number().nullish(),
+  mvi_risk_weight: z.number().nullish(),
+  valuation_metric: z.string().nullish(),
+  valuation_source: z.string().nullish(),
+  valuation_window: z.number().nullish(),
+  ma_window: z.number().nullish(),
+  ret_days: z.number().nullish(),
+  risk_window: z.number().nullish(),
+});
 const publication = z.object({
   latest: publishedPoint.extend({ regime: z.string().max(100) }),
   history: z.array(publishedPoint).min(1).max(4096),
@@ -191,6 +210,32 @@ const publication = z.object({
     icir: z.number(),
     n: z.number().int().positive(),
     as_of: z.iso.date(),
+    // v2 研究证据（可选；旧记录没有这些键，不补 0）。
+    mvi_rank_ic: z.number().min(-1).max(1).nullish(),
+    val_rank_ic: z.number().min(-1).max(1).nullish(),
+    risk_rank_ic: z.number().min(-1).max(1).nullish(),
+    risk_mdd_rank_ic: z.number().min(-1).max(1).nullish(),
+    mvi_icir: z.number().nullish(),
+    val_icir: z.number().nullish(),
+    risk_icir: z.number().nullish(),
+    mvi_t_stat: z.number().nullish(),
+    p_value: z.number().nullish(),
+    blocks: z.number().int().nullish(),
+    block_sign_consistency: z.number().nullish(),
+    pit_basis: z.string().max(64).nullish(),
+    pit_complete: z.boolean().nullish(),
+    lookahead_free: z.boolean().nullish(),
+    retrospective: z.boolean().nullish(),
+    label_source: z.string().max(200).nullish(),
+    legacy_weekly_labels_used: z.boolean().nullish(),
+    stability: z
+      .object({
+        early: stabilityBlock.nullish(),
+        recent: stabilityBlock.nullish(),
+        split_year: z.number().int().nullish(),
+      })
+      .nullish(),
+    weights: mviWeights.nullish(),
   }),
   overlay: z.object({
     index_code: z.string().max(32),

@@ -1,0 +1,2 @@
+# 宏观利率曲线日更（treasury/real/cn/cn2/gz/sofr/liquidity 7 源增量 30 天，检查点续跑；--apply 校验 bp_next）
+15 22 * * * root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-macro-curves.lock timeout 1800 nice -n 12 ionice -c2 -n7 .venv/bin/python -m scripts.sync_macro_curves --apply >> /var/log/bp-macro-curves.log 2>&1

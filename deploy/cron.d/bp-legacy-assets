@@ -1,0 +1,3 @@
+30 16 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-legacy-assets.lock timeout 1200 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/legacy_assets_refresh.py >> /var/log/bp-legacy-assets.log 2>&1
+30 21 * * 1-5 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-legacy-assets.lock timeout 1200 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/legacy_assets_refresh.py >> /var/log/bp-legacy-assets.log 2>&1
+30 6 * * 2-6 root cd /opt/balanced-portfolio && set -a && . ./.env && set +a && flock -n /tmp/bp-legacy-assets.lock timeout 1200 nice -n 12 ionice -c2 -n7 .venv/bin/python scripts/legacy_assets_refresh.py >> /var/log/bp-legacy-assets.log 2>&1

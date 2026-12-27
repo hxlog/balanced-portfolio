@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""港股个股日线 ETL：腾讯行情（bfq/qfq/hfq）→ bp_stock_quote_daily。
+"""港股个股日线 ETL：腾讯行情（bfq/hfq）→ bp_stock_quote_daily。
 
 模式：
-  --mode backfill  全量/补缺历史（腾讯 fqkline 不复权、hkfqkline 前/后复权，按 end 倒序分页）
+  --mode backfill  全量/补缺历史（腾讯 fqkline 不复权、hkfqkline 后复权，按 end 倒序分页）
   --mode daily     收盘后批量快照，仅写当日 bfq（腾讯 qt.gtimg.cn，60 只/请求）
-  --mode weekly    近 N 天三口径增量（复权因子变化时刷新近端）
+  --mode weekly    近 N 天两口径增量（复权因子变化时刷新近端）
 
 用法：
   python scripts/hk_stock_quotes.py --mode backfill --threads 10
@@ -142,7 +142,7 @@ def fetch_page(
     session: requests.Session, code: str, adjust: str, end: date, count: int = PAGE_SIZE
 ) -> list[tuple]:
     kind = "" if adjust == "bfq" else adjust
-    key = {"bfq": "day", "qfq": "qfqday", "hfq": "hfqday"}[adjust]
+    key = {"bfq": "day", "hfq": "hfqday"}[adjust]
     templates = _CANDIDATES_BFQ if adjust == "bfq" else _CANDIDATES_ADJ
     for url, template in templates:
         param = template.format(code=code, end=end.isoformat(), count=count, kind=kind)
@@ -190,7 +190,7 @@ def fetch_range(
 
 
 def sina_series(code: str, adjust: str, start: date, end: date) -> list[tuple]:
-    """新浪港股日线（akshare 本地计算 qfq/hfq），返回 (date, open, high, low, close, volume)。"""
+    """新浪港股日线（akshare 本地计算 hfq），返回 (date, open, high, low, close, volume)。"""
     import akshare as ak
 
     try:
@@ -458,7 +458,7 @@ def run_weekly(days: int, threads: int, source: str = "tencent") -> int:
     end = datetime.now(CN).date()
     start = end - timedelta(days=days)
     stocks = hk_universe()
-    tasks = [(code, adjust) for code in stocks for adjust in ("bfq", "qfq", "hfq")]
+    tasks = [(code, adjust) for code in stocks for adjust in ("bfq", "hfq")]
     print(f"weekly hk tasks={len(tasks)} window={start}..{end}", flush=True)
 
     local = threading.local()
@@ -511,7 +511,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["backfill", "daily", "weekly"], default="backfill")
     parser.add_argument("--codes", type=str, default="", help="逗号分隔，仅回填指定港股代码")
-    parser.add_argument("--adjusts", type=str, default="bfq,qfq,hfq")
+    parser.add_argument("--adjusts", type=str, default="bfq,hfq")
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--days", type=int, default=40)
     parser.add_argument("--end", type=str, default="", help="回填截止日 YYYY-MM-DD，默认今天")
@@ -522,7 +522,7 @@ def main() -> int:
         "--source",
         choices=["tencent", "sina", "auto"],
         default="auto",
-        help="行情源：tencent（三口径 kline，易被 WAF）/ sina（新浪，服务器可用）",
+        help="行情源：tencent（bfq/hfq kline，易被 WAF）/ sina（新浪，服务器可用）",
     )
     args = parser.parse_args()
     codes = [item.strip().zfill(5) for item in args.codes.split(",") if item.strip()]

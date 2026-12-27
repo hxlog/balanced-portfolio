@@ -59,6 +59,58 @@ function asLevel(value: unknown): ValuationLevel | null {
   return (LEVELS.has(text) ? text : null) as ValuationLevel | null;
 }
 
+const OFFICIAL_PUBLISHER_HOSTS = [
+  "csindex.com.cn",
+  "cnindex.com.cn",
+  "sse.com.cn",
+  "szse.cn",
+] as const;
+
+/**
+ * 仅允许已知官方发行方的 https PDF 文档链接：
+ * - 禁止 http、端口、用户名/密码、反斜杠、控制字符与 javascript:；
+ * - host 必须精确匹配或为白名单域名的子域名；
+ * - pathname 必须以 .pdf 结尾。
+ */
+export function sanitizeMethodologyUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!value || /[\u0000-\u001f\u007f]/.test(value) || value.includes("\\")) {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  if (url.username || url.password) return null;
+  if (url.port) return null;
+  const authority = /^https:\/\/([^/?#]+)/i.exec(value)?.[1] ?? "";
+  if (!authority || authority.includes("@") || authority.includes(":")) return null;
+  const host = url.hostname.toLowerCase();
+  if (!host || host.endsWith(".")) return null;
+  const allowed = OFFICIAL_PUBLISHER_HOSTS.some(
+    (domain) => host === domain || host.endsWith("." + domain),
+  );
+  if (!allowed) return null;
+  if (!url.pathname.toLowerCase().endsWith(".pdf")) return null;
+  return url.href;
+}
+
+/** 跟踪误差/信息比率展示门槛：状态 ok 且证据样本数为正。 */
+export function isTrackingVerified(
+  fund: Pick<DetailTrackerFund, "tracking_status" | "tracking_samples">,
+): boolean {
+  return (
+    fund.tracking_status === "ok" &&
+    typeof fund.tracking_samples === "number" &&
+    Number.isFinite(fund.tracking_samples) &&
+    fund.tracking_samples > 0
+  );
+}
+
 function mapConstituent(raw: unknown): DetailConstituent | null {
   if (!raw || typeof raw !== "object") return null;
   const item = raw as Record<string, unknown>;
@@ -79,6 +131,13 @@ function mapTrackerFund(raw: unknown): DetailTrackerFund | null {
   const item = raw as Record<string, unknown>;
   const fundCode = str(item.fund_code);
   if (!fundCode) return null;
+  const trackingStatusRaw = str(item.tracking_status);
+  const trackingStatus = trackingStatusRaw ? trackingStatusRaw.trim() : null;
+  const trackingSamplesRaw = num(item.tracking_samples);
+  const trackingSamples =
+    trackingSamplesRaw != null ? Math.max(0, Math.trunc(trackingSamplesRaw)) : null;
+  const verified =
+    trackingStatus === "ok" && trackingSamples != null && trackingSamples > 0;
   return {
     fund_code: fundCode,
     name: str(item.name) ?? fundCode,
@@ -102,10 +161,18 @@ function mapTrackerFund(raw: unknown): DetailTrackerFund | null {
     ytd: num(item.ytd),
     ann_vol_1y: num(item.ann_vol_1y),
     max_dd_1y: num(item.max_dd_1y),
-    tracking_error_1y: num(item.tracking_error_1y),
-    info_ratio_1y: num(item.info_ratio_1y),
+    tracking_error_1y: verified ? num(item.tracking_error_1y) : null,
+    info_ratio_1y: verified ? num(item.info_ratio_1y) : null,
     risk_ret_3y_ann: num(item.risk_ret_3y_ann),
     risk_ret_5y_ann: num(item.risk_ret_5y_ann),
+    // 可选兼容字段。
+    benchmark: str(item.benchmark),
+    fund_scale_as_of: dateStr(item.fund_scale_as_of),
+    tracking_start: dateStr(item.tracking_start),
+    tracking_end: dateStr(item.tracking_end),
+    tracking_samples: trackingSamples,
+    tracking_status: trackingStatus,
+    benchmark_basis: str(item.benchmark_basis),
     // 后端 get_index_tracker_funds 只返回批量 risk_updated_at / updated_at，
     // 不返回单只基金的风险净值截止日；这里只做兼容映射，不再臆造 risk_as_of。
     risk_updated_at: str(item.risk_updated_at) ?? str(item.updated_at),
@@ -226,6 +293,7 @@ export function mapValuationDetail(
         .filter((item): item is DetailPercentile => item !== null)
     : [];
   const trackerMeta = mapTrackerFundsMeta(raw, trackerFunds);
+  const methodologySource = objectRecord(raw.detail) ?? raw;
 
   const rawRisk = raw.risk;
   const risk: ValuationDetailData["risk"] = {};
@@ -247,6 +315,13 @@ export function mapValuationDetail(
     income_method: str(raw.income_method),
     weight_method: str(raw.weight_method),
     intro: str(raw.intro),
+    methodology_summary:
+      str(raw.methodology_summary) ?? str(methodologySource.methodology_summary),
+    methodology_url:
+      sanitizeMethodologyUrl(raw.methodology_url) ??
+      sanitizeMethodologyUrl(methodologySource.methodology_url),
+    methodology_checked_at:
+      str(raw.methodology_checked_at) ?? str(methodologySource.methodology_checked_at),
     trade_date: dateStr(raw.trade_date),
     industry: str(raw.industry),
     close: num(raw.close_price),
@@ -290,8 +365,9 @@ function mapHistoryPoint(raw: unknown): ValuationHistoryPoint | null {
   const item = raw as Record<string, unknown>;
   const date = isoDate(item.trade_date);
   const value = num(item.value);
+  const close = num(item.close);
   if (!date || value == null) return null;
-  return { trade_date: date, value };
+  return { trade_date: date, value, close: close != null && close > 0 ? close : null };
 }
 
 /** history 响应 `data` -> `ValuationHistoryData`；按日期升序。 */
